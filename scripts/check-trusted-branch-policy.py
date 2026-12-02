@@ -120,7 +120,10 @@ def validate_profile(policy: object, repo: Path) -> tuple[str, ...] | None:
         raise CheckError("base branchPolicy is not an object; refusing ambiguous policy")
     if value.get("profile") != PROFILE:
         raise CheckError(f"base branchPolicy profile is not {PROFILE!r}")
-    allowed = {"profile", "integrationBranch", "stableBranch", "protectedPaths"}
+    allowed = {
+        "profile", "integrationBranch", "stableBranch", "protectedPaths",
+        "featureIntegrationBranches",
+    }
     if set(value) - allowed:
         raise CheckError("base branchPolicy has unknown fields")
     integration = value.get("integrationBranch")
@@ -134,6 +137,22 @@ def validate_profile(policy: object, repo: Path) -> tuple[str, ...] | None:
     ):
         raise CheckError("base branchPolicy has invalid or equal integration/stable branches")
     for name in (integration, stable):
+        checked = subprocess.run(
+            ["git", "-C", str(repo), "check-ref-format", "--branch", name],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if checked.returncode != 0:
+            raise CheckError(f"base branchPolicy has unsafe branch name {name!r}")
+    features = value.get("featureIntegrationBranches", [])
+    if not isinstance(features, list) or any(not isinstance(name, str) or not name for name in features):
+        raise CheckError("base branchPolicy.featureIntegrationBranches is not a list of non-empty names")
+    if len(set(features)) != len(features):
+        raise CheckError("base branchPolicy.featureIntegrationBranches has duplicate entries")
+    for name in features:
+        if any(char in name for char in "*?[]") or "main" in name or name in (integration, stable):
+            raise CheckError(f"base branchPolicy.featureIntegrationBranches has a disallowed entry {name!r}")
         checked = subprocess.run(
             ["git", "-C", str(repo), "check-ref-format", "--branch", name],
             capture_output=True,

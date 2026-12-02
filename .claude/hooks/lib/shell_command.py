@@ -77,6 +77,110 @@ CLI_PATH_WRITE = re.compile(
     r"|(?<![A-Za-z0-9_/$])(?:source|\.)(?=$|[\s;&|()])"
 )
 
+CLI_PATH_SEGMENT_SPLIT = re.compile(r"[;&|\n(){}`]")
+CLI_PATH_LEADING_KEYWORDS = {"then", "do", "else", "elif", "if", "while", "until", "!", "time"}
+CLI_PATH_NAME_BUILTINS = {"declare", "typeset", "local", "readonly", "export"}
+CLI_PATH_ANY_EXPANSION_BUILTINS = {"read", "mapfile", "readarray", "eval"}
+
+
+# A bare word from the safe filename alphabet, or the same text fully quoted.
+# The bare form excludes `#`, which Bash reads as the start of a comment at a
+# word boundary: in `cd #…; cat …` the comment hides the cat, so that line can
+# never prove the later body is heredoc data.
+DATA_HEREDOC_LITERAL_WORD = (
+    r"(?:[A-Za-z0-9_./+-]+|'[^'\\$`\n]*'|\"[^\"\\$`\n]*\")"
+)
+DATA_HEREDOC_CD_PREAMBLE = re.compile(
+    r"[ \t]*cd[ \t]+" + DATA_HEREDOC_LITERAL_WORD + r"[ \t]*(?:;|&&|\n)[ \t]*"
+)
+DATA_HEREDOC_CAT_OPENER = re.compile(
+    r"cat[ \t]+>[ \t]*" + DATA_HEREDOC_LITERAL_WORD + r"[ \t]+"
+    r"<<(?P<quote>['\"])(?P<delimiter>[A-Za-z_][A-Za-z0-9_]*)(?P=quote)[ \t]*\n"
+)
+
+
+def mask_literal_data_heredoc_body(command: str) -> str:
+    """Mask the body of an anchored `cat > FILE <<'DELIM'` data heredoc.
+
+    `computed_cli_path_rebind` is a textual pre-scan: a line of prose that
+    starts with `.` or `source` reads as a command even when it sits in a
+    heredoc body whose quoted delimiter makes it inert data. This proves only
+    the narrow shape the false refusal came from: an optional literal
+    `cd …;` / `cd … &&` / `cd …` newline prefix, a standalone
+    `cat > literal-file <<'DELIM'` opener as the first command, and an exact
+    closing delimiter line. Anything ambiguous -- an unquoted delimiter, a
+    path or cd target outside the safe bare or fully quoted form, a comment
+    start such as `cd #…`, a CR or CRLF line ending, another command before
+    it, a missing terminator -- returns the original text, so the
+    full-original scan stays in force. Only the body region is masked; the
+    opener line, the delimiter line and every other command stay visible.
+    """
+    preamble = DATA_HEREDOC_CD_PREAMBLE.match(command)
+    opener = DATA_HEREDOC_CAT_OPENER.match(command, preamble.end() if preamble else 0)
+    if not opener:
+        return command
+    delimiter = opener.group("delimiter")
+    body_start = opener.end()
+    cursor = body_start
+    while True:
+        end = command.find("\n", cursor)
+        line = command[cursor:] if end < 0 else command[cursor:end]
+        if line == delimiter:
+            body = command[body_start:cursor]
+            masked = "".join(
+                char if char in "\r\n" else " " for char in body
+            )
+            return command[:body_start] + masked + command[cursor:]
+        if end < 0:
+            return command
+        cursor = end + 1
+
+
+def computed_cli_path_rebind(command: str) -> bool:
+    """True when a builtin may bind a computed name, or a file is sourced.
+
+    `declare "$v=x"` can rebind MULTICA_CLI_PATH although the command never
+    spells the name. Fails closed: a `$` in the name position of an assignment
+    builtin, in any argument of `read`, `mapfile`, `readarray` or `eval`, in
+    the target of `printf -v` or `declare -n`, or a `source` or `.` command
+    taints the command.
+    """
+    for segment in CLI_PATH_SEGMENT_SPLIT.split(command):
+        words = segment.split()
+        while words:
+            first = words[0].lstrip("\\").strip("'\"")
+            if first in CLI_PATH_LEADING_KEYWORDS or first in ("builtin", "command"):
+                words = words[1:]
+                if first == "command":
+                    while words and words[0] in ("-p", "-v", "-V", "--"):
+                        words = words[1:]
+            elif ENV_ASSIGN.match(words[0]):
+                words = words[1:]
+            else:
+                break
+        if not words:
+            continue
+        head, rest = words[0].lstrip("\\").strip("'\""), words[1:]
+        if head in ("source", "."):
+            return True
+        if head in CLI_PATH_ANY_EXPANSION_BUILTINS:
+            if any("$" in word for word in rest):
+                return True
+        elif head == "printf":
+            if "-v" in rest and any("$" in word for word in rest):
+                return True
+        elif head in CLI_PATH_NAME_BUILTINS:
+            if any(
+                word.startswith("-") and not word.startswith("--") and "n" in word
+                for word in rest
+            ) and any("$" in word for word in rest):
+                return True
+            for word in rest:
+                if not word.startswith("-") and "$" in word.split("=", 1)[0]:
+                    return True
+    return False
+
+
 LITERAL_SENTINEL = "\x01"
 SUBSTITUTION_PLACEHOLDER = "$__command_substitution__"
 
@@ -151,6 +255,7 @@ def normalize_newlines(command: str) -> str:
 
 
 REDIRECT_OPERATOR = re.compile(r"(?:[0-9]+|&)?(?:>>|>\||>&|<>|>|<)")
+REDIRECT_WORD = re.compile(r"(?:[0-9]+|&)?(?:>>|>\||>&|<>|<<<|<<|>|<)")
 REDIRECT_DUP_TARGET = re.compile(r"[0-9]+-?|-")
 
 
@@ -230,6 +335,38 @@ def strip_leading_redirects(command: str) -> str:
         output.append(char)
         index += 1
     return "".join(output)
+
+
+def strip_redirections(arguments: list[str]) -> list[str]:
+    """Drop shell redirection words from a command's argument list.
+
+    `walk` passes a clause's tokens through with redirections intact, so
+    `gh pr merge 12 2>&1` arrives with `2>` among the arguments and a later
+    argument parser reads it as a second operand. The shell removes these
+    before the command runs; they are not arguments.
+
+    A word whose text was quoted or escaped is a real argument: `--subject ">"`
+    keeps its `>`. An unquoted operator with no attached target (`>` then
+    `/tmp/out`) takes the next token as the file the shell would open, so both
+    are dropped. `>>`, `>|`, `>&`, `<>`, `<<<`, `<<`, `>` and `<` are matched,
+    with an optional fd number or `&` prefix.
+    """
+    kept: list[str] = []
+    index = 0
+    while index < len(arguments):
+        token = arguments[index]
+        index += 1
+        if getattr(token, "literal", False):
+            kept.append(token)
+            continue
+        match = REDIRECT_WORD.match(token)
+        if not match:
+            kept.append(token)
+            continue
+        if match.end() == len(token) and index < len(arguments):
+            # The operator has no target attached: the next token is its target.
+            index += 1
+    return kept
 
 
 def mask_literals(command: str) -> str:
@@ -314,6 +451,61 @@ def strip_line_continuations(command: str) -> str:
     return "".join(output)
 
 
+def shell_command_option(arguments: list[str]) -> int:
+    """Index of the `-c` option that carries a command string, or -1."""
+    for index, option in enumerate(arguments):
+        if option == "-c" or (
+            option.startswith("-") and not option.startswith("--") and "c" in option[1:]
+        ):
+            return index
+    return -1
+
+
+def reads_stdin_as_script(executable: str, arguments: list[str]) -> bool:
+    """A shell with no `-c` string and no script operand runs what it is fed."""
+    if executable not in SHELLS:
+        return False
+    if shell_command_option(arguments) >= 0:
+        return False
+    return not any(not token.startswith("-") for token in arguments)
+
+
+GIT_VALUE_OPTIONS = frozenset(
+    {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path",
+     "--super-prefix", "--config-env", "--attr-source"}
+)
+
+
+def git_aliases(arguments: list[str]) -> dict[str, str]:
+    """Aliases defined by `-c alias.NAME=VALUE` among git's global options."""
+    aliases: dict[str, str] = {}
+    index = 0
+    while index < len(arguments):
+        token = str(arguments[index])
+        if token == "--" or not token.startswith("-"):
+            break
+        value = None
+        if token == "-c" and index + 1 < len(arguments):
+            value = str(arguments[index + 1])
+            index += 2
+        elif token.startswith("-c") and not token.startswith("--") and len(token) > 2:
+            value = token[2:]
+            index += 1
+        elif token in GIT_VALUE_OPTIONS:
+            index += 2
+        else:
+            index += 1
+        if value is not None and value.lower().startswith("alias.") and "=" in value:
+            name, _, body = value[len("alias."):].partition("=")
+            aliases[name.lower()] = body
+    return aliases
+
+
+def git_alias_shell_commands(arguments: list[str]) -> list[str]:
+    """The shell commands of every `!` alias defined on the git command line."""
+    return [body[1:] for body in git_aliases(arguments).values() if body.startswith("!")]
+
+
 def tokenize(command: str) -> list[Word]:
     normalized = normalize_newlines(strip_line_continuations(command))
     plain = lex(normalized)
@@ -321,6 +513,16 @@ def tokenize(command: str) -> list[Word]:
     if len(masked) != len(plain):
         return [Word(token) for token in plain]
     return [Word(token, token != mask) for token, mask in zip(plain, masked)]
+
+
+def script_file_tokens(command: str) -> list[Word]:
+    """Keep pipeline operators and separate file redirects for the gh rule."""
+    spacing = []
+    start = 0
+    for match in re.finditer(r"(?:(?<![^\s;&|()])[0-9]+)?(?:<<<|<<|>>|<>|[<>]&|[<>])", mask_literals(command)):
+        spacing.extend((command[start:match.start()], " ", match.group(), " "))
+        start = match.end()
+    return tokenize("".join(spacing) + command[start:])
 
 
 def split_clauses(tokens: list[str]) -> list[list[str]]:
@@ -696,7 +898,9 @@ def feeds_shell(clause: str) -> bool:
 
 
 def strip_heredocs(
-    command: str, shell_bodies: list[str] | None = None
+    command: str,
+    shell_bodies: list[str] | None = None,
+    all_bodies: list[str] | None = None,
 ) -> tuple[str, list[str]]:
     """Cut heredoc bodies out of the command before it is tokenised.
 
@@ -796,6 +1000,8 @@ def strip_heredocs(
                 for body, (_, _, expands), feeds in zip(every_body, pending, receivers):
                     if feeds or piped:
                         shell_bodies.append(re.sub(r"\\([$`\\])", r"\1", body) if expands else body)
+            if all_bodies is not None:
+                all_bodies.extend(every_body)
             pending = []
             receivers = []
             clause_start = len(output)
@@ -1057,12 +1263,15 @@ def walk(
     # source. It affects only the special runtime reference, never other
     # variable resolution. Nested strings are rescanned as wrappers unwrap them.
     taint_text = join_line_continuations(command)
-    if CLI_PATH_WRITE.search(taint_text) or CLI_PATH_WRITE.search(
-        taint_text.translate(str.maketrans("", "", "'\"\\"))
+    if (
+        CLI_PATH_WRITE.search(taint_text)
+        or CLI_PATH_WRITE.search(taint_text.translate(str.maketrans("", "", "'\"\\")))
+        or computed_cli_path_rebind(mask_literal_data_heredoc_body(taint_text))
     ):
         variables[CLI_PATH_TAINT] = "1"
     shell_bodies: list[str] = []
-    command, expanding_bodies = strip_heredocs(command, shell_bodies)
+    all_bodies: list[str] = []
+    command, expanding_bodies = strip_heredocs(command, shell_bodies, all_bodies)
     # This record is intentionally separate from `variables`: it contains all
     # assignment values for arithmetic inspection, not a simulated shell state.
     masked_command, _ = scan_substitutions(command)
@@ -1092,7 +1301,19 @@ def walk(
         )
     command = strip_leading_redirects(command)
 
-    for clause in split_clauses(tokenize(command)):
+    clauses = split_clauses(tokenize(command))
+    if all_bodies and not shell_bodies:
+        # A heredoc is data until a shell reads it: `bash <<E` runs the body
+        # although the opening clause's partial text did not identify a shell.
+        for clause in clauses:
+            start = command_index(clause, variables)
+            if start >= 0 and reads_stdin_as_script(
+                clause[start].rsplit("/", 1)[-1], clause[start + 1 :]
+            ):
+                shell_bodies.extend(all_bodies)
+                break
+
+    for clause in clauses:
         record_assignments(clause, variables)
         index = command_index(clause, variables)
         if index < 0:
@@ -1145,6 +1366,10 @@ def walk(
                         arithmetic_seen,
                     )
                     break
+        elif executable == "git":
+            # `git -c alias.x='!cmd' x` runs `cmd` through the shell.
+            for body in git_alias_shell_commands(remaining):
+                walk(body, visit, blocked_names, variables.copy(), arithmetic_assignments, arithmetic_seen)
         elif executable == "eval" and remaining:
             walk(
                 " ".join(remaining),

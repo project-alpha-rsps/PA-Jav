@@ -12,7 +12,7 @@ import os
 import shlex
 from typing import NamedTuple
 
-from shell_command import ENV_ASSIGN, Denial, deny, split_clauses, tokenize, walk
+from shell_command import ENV_ASSIGN, Denial, deny, split_clauses, strip_redirections, tokenize, walk
 
 GLOBAL_VALUE_OPTIONS = {
     "--attr-source",
@@ -298,10 +298,13 @@ def parse(
 ) -> tuple[set[str], set[str], list[str]]:
     """Split subcommand arguments into short flags, long options and operands.
 
-    A short option that takes a value consumes the rest of its cluster
-    (`-mfix`) or the next token (`-m fix`), so a value is never mistaken for a
-    flag.
+    Shell redirection words (`2>&1`, `>/dev/null`) are dropped first with
+    `strip_redirections`, so the shell syntax the command ran under is never
+    read as an operand. A short option that takes a value then consumes the
+    rest of its cluster (`-mfix`) or the next token (`-m fix`), so a value is
+    never mistaken for a flag.
     """
+    arguments = strip_redirections(arguments)
     value_long = value_long or set()
     flags: set[str] = set()
     longs: set[str] = set()
