@@ -42,7 +42,7 @@ os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
 
 sys.path.insert(0, str(LIB))
 
-from repo_policy import Policy, PolicyError, load  # noqa: E402
+from repo_policy import Policy, PolicyError, branch_policy_matches, load  # noqa: E402
 
 
 # --------------------------------------------------------------------------
@@ -692,13 +692,16 @@ def test_block_git_unsafe() -> None:
         )
 
     # (7) `cwd` not a Git checkout at all cannot show the tree is clean, so
-    # it fails closed.
+    # it fails closed. With branchPolicy configured, the branch policy refuses
+    # first because it cannot determine the current branch.
     with tempfile.TemporaryDirectory() as not_a_repo:
         run_hook(
             "block-git-unsafe.sh",
             bash("git reset --hard"),
             2,
-            "discards uncommitted work",
+            "cannot determine the current branch safely"
+            if load(HOOKS).branch_policy
+            else "discards uncommitted work",
             project_dir=Path(not_a_repo),
         )
 
@@ -720,6 +723,9 @@ def test_branch_policy_full_git_hook_binds_push_and_local_history() -> None:
             policy_path = hooks / "policy.json"
             policy = json.loads(policy_path.read_text(encoding="utf-8"))
             policy["repository"] = f"fixture {repo.name}"
+            # configure() opts fixtures in; repo B starts without a profile.
+            if policy.get("branchPolicy"):
+                policy.pop("branchPolicy", None)
             policy_path.write_text(json.dumps(policy, indent=2) + "\n", encoding="utf-8")
 
         def configure(repo: Path) -> None:
@@ -820,6 +826,126 @@ def test_branch_policy_full_git_hook_binds_push_and_local_history() -> None:
         # Nested shells cannot preserve the caller's actual `cd` scope in the
         # visitor stream; active policy rejects rather than guessing.
         on_repo(repo_a, f"bash -c 'git -C {repo_b} commit -m wrapped'", 2, "cannot bind", silent=False)
+
+
+def test_branch_policy_feature_integration_branches() -> None:
+    """A listed feature branch is guarded like integration and merges under its rules."""
+    listed = "feature/rev-candidate"
+    with tempfile.TemporaryDirectory() as raw:
+        root = Path(raw)
+        repo = root / "repo"
+        fake_bin = root / "bin"
+        repo.mkdir()
+        fake_bin.mkdir()
+        _init_repo(repo)
+        _git(repo, "remote", "set-url", "origin", "https://github.com/owner/repo.git")
+        _git(repo, "branch", "-M", "main")
+        _git(repo, "checkout", "-qb", "dev")
+        _git(repo, "checkout", "-qb", listed)
+        (repo / "README.md").write_text("listed\n", encoding="utf-8")
+        _git(repo, "commit", "-qam", "listed only")
+        listed_sha = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+        ).stdout.strip()
+        _git(repo, "checkout", "-q", "dev")
+        _git(repo, "checkout", "-qb", "feature/topic")
+        (repo / "README.md").write_text("topic\n", encoding="utf-8")
+        _git(repo, "commit", "-qam", "topic commit")
+        head = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+        ).stdout.strip()
+        hooks = repo / ".claude" / "hooks"
+        hooks.parent.mkdir(parents=True)
+        shutil.copytree(HOOKS, hooks)
+        policy_path = hooks / "policy.json"
+        policy = json.loads(policy_path.read_text(encoding="utf-8"))
+        policy["repository"] = "fixture"
+        policy["branchPolicy"] = {
+            "profile": "project-alpha-v1",
+            "integrationBranch": "dev",
+            "stableBranch": "main",
+            "protectedPaths": [".claude/**", ".github/workflows/**", "scripts/**"],
+            "featureIntegrationBranches": [listed],
+        }
+        policy_path.write_text(json.dumps(policy, indent=2) + "\n", encoding="utf-8")
+        gh = fake_bin / "gh"
+        gh.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "args = sys.argv[1:]\n"
+            "if args[:2] == ['repo', 'view']:\n"
+            "    print(args[2])\n"
+            "elif args[:2] == ['pr', 'view']:\n"
+            "    print(json.dumps({'number': 7, 'state': 'OPEN', "
+            "'baseRefName': os.environ['BRANCH_POLICY_FAKE_BASE'], "
+            "'headRefName': args[2], 'headRefOid': os.environ['BRANCH_POLICY_FAKE_HEAD'], "
+            "'headRepository': {'nameWithOwner': args[4]}}))\n"
+            "else:\n"
+            "    raise SystemExit('unsupported fake gh argv: ' + repr(args))\n",
+            encoding="utf-8",
+        )
+        gh.chmod(0o755)
+
+        def merge(base: str, command: str, expected: int, *messages: str) -> None:
+            run_hook(
+                "block-gh-unsafe.sh",
+                {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(repo)},
+                expected,
+                *messages,
+                silent=expected == 0,
+                hooks_dir=hooks,
+                project_dir=repo,
+                env={
+                    "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+                    "BRANCH_POLICY_FAKE_HEAD": head,
+                    "BRANCH_POLICY_FAKE_BASE": base,
+                },
+            )
+
+        def git_hook(command: str, expected: int, *messages: str) -> None:
+            run_hook(
+                "block-git-unsafe.sh",
+                {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": str(repo)},
+                expected,
+                *messages,
+                silent=expected == 0,
+                hooks_dir=hooks,
+                project_dir=repo,
+            )
+
+        squash = f"gh pr merge --squash --match-head-commit {head}"
+        merge(listed, squash, 0)
+        merge("dev", squash, 0)
+        merge("feature/unlisted", squash, 2, "only into integration")
+        merge(listed, f"gh pr merge --rebase --match-head-commit {head}", 2, "squash PR")
+        merge(listed, f"gh pr merge --merge --match-head-commit {head}", 2, "squash PR")
+        merge(listed, f"gh pr merge --squash --admin --match-head-commit {head}", 2, "branch protection")
+        merge(listed, f"gh pr merge --squash --auto --match-head-commit {head}", 2, "automatic merge")
+        merge(listed, "gh pr merge --squash", 2, "--match-head-commit")
+        merge("main", squash, 2, "into stable are prohibited")
+        # Shell redirections are shell syntax, not a second PR target: each of
+        # these is the same allowed merge with only the redirect spelling
+        # changed. A wrong number with a redirect is still refused.
+        merge(listed, f"gh pr merge 7 --squash --match-head-commit {head} 2>&1 | tail -5", 0)
+        merge(listed, f"gh pr merge 7 --squash --match-head-commit {head} >/dev/null", 0)
+        merge(listed, f"gh pr merge 7 --squash --match-head-commit {head} 2>/dev/null", 0)
+        merge(listed, f"gh pr merge 8 --squash --match-head-commit {head} 2>&1", 2, "guessed")
+
+        git_hook(f"git push -u origin feature/topic", 0)
+        git_hook("git push -u origin feature/topic 2>&1", 0)
+        git_hook(f"git push origin feature/topic:refs/heads/{listed} 2>&1", 2, "direct pushes to integration")
+        git_hook(f"git push origin HEAD:refs/heads/{listed}", 2, "direct pushes to integration")
+        git_hook(f"git push origin {listed}", 2, "direct pushes to integration")
+        git_hook(f"git push origin feature/topic:{listed}", 2, "direct pushes to integration")
+        git_hook(f"git branch -f {listed} HEAD", 2, "moving a local shared-branch ref")
+        git_hook(f"git update-ref refs/heads/{listed} HEAD", 2, "raw update-ref")
+        git_hook("git commit -m topic", 0)
+        # A listed branch never promotes: its commit is not reachable from integration.
+        git_hook(f"git push origin {listed_sha}:refs/heads/main", 2, "reachable from freshly fetched integration")
+        _git(repo, "checkout", "-q", listed)
+        for command in ("git commit -m x", "git merge feature/topic", "git rebase dev",
+                        "git reset --hard HEAD", "git cherry-pick HEAD"):
+            git_hook(command, 2, f"shared branch `{listed}`")
 
 
 def test_block_gh_unsafe() -> None:
@@ -976,6 +1102,64 @@ def test_branch_policy_full_gh_hook_binds_origin_and_cd_context() -> None:
             silent=True,
             cwd=root,
         )
+        run_merge(repo_a, head_a, f"bash -c '{merge_command}'", 2, "cannot bind this merge")
+
+        script_merge = f"gh pr merge 1 --squash --match-head-commit {head_a} --subject s --body b\n"
+        fixtures = {
+            "m.sh": script_merge,
+            "api.sh": "gh api -X PUT repos/o/r/pulls/1/merge\n",
+            "a.sh": "bash b.sh\n",
+            "b.sh": script_merge,
+            "dynamic.sh": '"$GH" pr merge 1\n',
+            "walker.sh": "GH=gh\n$GH -R o/r pr 'merge' 1\n",
+            "ok.sh": "#!/bin/sh\ntrue\n",
+            "gradlew": '#!/bin/sh\nexec "$JAVACMD" "$@"\n',
+            "pr.sh": "gh pr view 1\ngh pr create --title example --body 'gh pr merge 1'\n",
+            "data.sh": "cat <<'EOF'\n" + script_merge + "EOF\n",
+            "cycle.sh": "source cycle.sh\n",
+            "depth4.sh": "bash depth3.sh\n",
+            "depth3.sh": "bash a.sh\n",
+            "depth5.sh": "bash depth4.sh\n",
+            "cd.sh": "cd nested && bash nested.sh\n",
+        }
+        for name, text in fixtures.items():
+            (repo_a / name).write_text(text, encoding="utf-8")
+        (repo_a / "m.sh").chmod(0o755)
+        (repo_a / "nested").mkdir()
+        (repo_a / "nested" / "nested.sh").write_text(script_merge, encoding="utf-8")
+        (repo_a / "binary").write_bytes(b"\0\n" + script_merge.encode())
+        (repo_a / "large.sh").write_text("#" * (256 * 1024) + "\n" + script_merge, encoding="utf-8")
+        denied = [
+            ("bash m.sh", "m.sh"), ("sh m.sh", "m.sh"), ("source m.sh", "m.sh"),
+            (". m.sh", "m.sh"), ("./m.sh", "m.sh"), (str(repo_a / "m.sh"), "m.sh"),
+            ("bash < m.sh", "m.sh"), ('bash <"m.sh"', "m.sh"),
+            ("cat m.sh | bash", "m.sh"), ("cat ok.sh m.sh | sh -s", "m.sh"),
+            (f"cat > generated.sh <<'EOF'\n{script_merge}EOF\nbash generated.sh", "generated.sh"),
+            ("bash api.sh", "api.sh"), ("bash a.sh", "b.sh"),
+            ("bash dynamic.sh", "dynamic.sh"), ("bash walker.sh", "walker.sh"),
+            ("bash depth4.sh", "b.sh"), ("bash cd.sh", "nested/nested.sh"),
+        ]
+        for configured in (True, False):
+            if not configured:
+                policy_path = repo_a / ".claude" / "hooks" / "policy.json"
+                policy = json.loads(policy_path.read_text(encoding="utf-8"))
+                del policy["branchPolicy"]
+                policy_path.write_text(json.dumps(policy), encoding="utf-8")
+                run_merge(repo_a, head_a, f"bash -c '{merge_command}'", 0, silent=True)
+            run_merge(repo_a, head_a, "cd repo-a && bash m.sh", 2, str(repo_a / "m.sh"), cwd=root)
+            for command, name in denied:
+                run_merge(
+                    repo_a, head_a, command, 2,
+                    f"[block-gh-unsafe] a gh merge inside a script file ({repo_a / name}) "
+                    "cannot be bound to a reviewed head. Allowed next step: run `gh pr merge` as "
+                    "a top-level command from the pull request's head branch, as branchPolicy "
+                    "requires; do not wrap it in a script or another shell.",
+                )
+            for name in (
+                "ok.sh", "gradlew", "missing.sh", "pr.sh", "data.sh", "cycle.sh", "binary",
+                "large.sh", "depth5.sh",
+            ):
+                run_merge(repo_a, head_a, f"bash {name}", 0, silent=True)
 
 
 def test_branch_policy_full_git_hook_uses_pinned_policy_authoritatively() -> None:
@@ -1445,7 +1629,18 @@ def test_block_config_commentary(policy: Policy) -> None:
         SKIPPED.append("block-config-commentary: git could not list tracked files")
         return
 
-    identifier_target = next((f for f in files if policy.checks_task_identifiers(f)), None)
+    # Protected paths refuse before the task-identifier content check runs.
+    branch_policy = load(HOOKS).branch_policy
+    protected_paths = branch_policy["protectedPaths"] if branch_policy else ()
+    identifier_target = next(
+        (
+            f
+            for f in files
+            if policy.checks_task_identifiers(f)
+            and not any(branch_policy_matches(pattern, f) for pattern in protected_paths)
+        ),
+        None,
+    )
     if identifier_target and policy.task_prefixes:
         path = ROOT / identifier_target
         existing = path.read_text(encoding="utf-8", errors="replace")
@@ -2591,6 +2786,9 @@ def test_pre_bash_entrypoint_runs_every_rule_and_fails_closed() -> None:
 def test_tokenizer_bypass_forms() -> None:
     """Each form that hides a command from the tokenizer is denied where the plain form is."""
     force_push = "[block-git-unsafe] force-pushing"
+    branch_policy = load(HOOKS).branch_policy
+    alias_refusal = "cannot bind an unknown Git command to its alias configuration"
+    alias_push = alias_refusal if branch_policy else force_push
     admin_merge = "branch protection rules"
     # With `kubectl` on PATH the hook reports the PATH resolution; without it, the policy
     # message. Both are block-runtime denies; test_kubectl_path_branches pins each.
@@ -2617,8 +2815,15 @@ def test_tokenizer_bypass_forms() -> None:
         # git's own indirection.
         ("git --attr-source HEAD push --force origin main", force_push),
         ("git -c alias.x='push --force' x origin main", force_push),
-        ("git -c alias.x='!git push --force' x", force_push),
+        ("git -c alias.x='!git push --force' x", alias_push),
         ("git -calias.x='push --force' x origin main", force_push),
+        # A `!` alias runs its body through the shell: the runtime parser must
+        # visit the nested command, not stop at `git`.
+        ("git -c alias.x='!kubectl get pods' x", kubectl),
+        ("git -calias.x='!kubectl get pods' x", kubectl),
+        ("git --attr-source HEAD -c alias.x='!kubectl get pods' x", kubectl),
+        # A shell fed by a heredoc after a command-substitution prefix.
+        ("x=$(echo a; echo b) bash <<'E'\nkubectl get pods\nE", kubectl),
     )
     for command, message in forms:
         if message == kubectl:
@@ -2638,8 +2843,17 @@ def test_tokenizer_bypass_forms() -> None:
         "cat <<E | bash\necho hi\nE",
         "git --attr-source HEAD status",
         "git -c alias.st='status -s' st",
+        "x=$(echo a; echo b) bash <<'E'\necho hi\nE",
     ):
         run_hook("pre-bash.sh", bash(command), 0, silent=True)
+    # An inert `!` alias still runs its body through the shell. The branch
+    # policy fails closed on any alias binding it cannot inspect, so it refuses
+    # this form; the plain rule allows it. Keep both behaviours pinned.
+    alias_command = "git -c alias.inert='!echo hi' inert"
+    if branch_policy:
+        run_hook("pre-bash.sh", bash(alias_command), 2, alias_refusal)
+    else:
+        run_hook("pre-bash.sh", bash(alias_command), 0, silent=True)
 
 
 def test_kubectl_path_branches() -> None:
@@ -2913,6 +3127,14 @@ def test_runtime_cli_path(policy: Policy) -> None:
             "sou\\\nrce ./f",
             "MULTICA_CLI\\\n_PATH=/bin/sh",
             "exp\\\nort MULTICA_CLI_PATH=/bin/sh",
+            # Computed-name rebinding: Bash removes quotes and expands the name
+            # before the builtin sees it, so the literal scan alone misses it.
+            'v=MULTICA_CLI_PATH; declare "$v=/bin/sh"',
+            'v=MULTICA_CLI_PATH; declare -n "$v" x',
+            'v=MULTICA_CLI_PATH; printf -v "$v" %s /bin/sh',
+            'v=MULTICA_CLI_PATH; read "$v" <<< /bin/sh',
+            'v=MULTICA_CLI_PATH; mapfile -t "$v" <<< /bin/sh',
+            'v=MULTICA_CLI_PATH; eval "$v=/bin/sh"',
         ):
             run_hook(hook, bash(f'{mutation}; "$MULTICA_CLI_PATH" issue get x'), 2, refusal, env=trusted)
         for command in (
@@ -2935,6 +3157,32 @@ def test_runtime_cli_path(policy: Policy) -> None:
             'bash <<\'EOF\'\nexp\\\nort MULTICA_CLI_PATH=/bin/sh\n"$MULTICA_CLI_PATH" x\nEOF',
         ):
             run_hook(hook, bash(command), 2, refusal, env=trusted)
+        # The computed-name pre-scan masks only a proven `cat > FILE <<'DELIM'`
+        # data body. The literal scans still read the original text, so a
+        # dot/source line and every ambiguous shape stay refused.
+        run_hook(
+            hook,
+            bash("cat > ./measurement.md <<'EOF'\nread $x\nEOF\n"
+                 '"$MULTICA_CLI_PATH" issue get x'),
+            0,
+            env=trusted,
+        )
+        run_hook(
+            hook,
+            bash("true; cat > ./measurement.md <<'EOF'\nread $x\nEOF\n"
+                 '"$MULTICA_CLI_PATH" issue get x'),
+            2,
+            refusal,
+            env=trusted,
+        )
+        run_hook(
+            hook,
+            bash("cat > ./measurement.md <<'EOF'\n. ./source-is-data\nEOF\n"
+                 '"$MULTICA_CLI_PATH" issue get x'),
+            2,
+            refusal,
+            env=trusted,
+        )
         # An unset value is genuinely absent, not replaced by the runner's own.
         saved = os.environ.pop("MULTICA_CLI_PATH", None)
         try:
@@ -2973,6 +3221,79 @@ def test_runtime_cli_path(policy: Policy) -> None:
         assert not marker.exists(), "a synthetic payload was executed"
 
 
+def test_shell_command_runtime_parser() -> None:
+    """The ported runtime parser helpers, proved in-process on inert text.
+
+    `walk` only inspects the string and the visitor records names; no fixture
+    command is executed and no external executable is needed.
+    """
+    global TESTS
+    sys.path.insert(0, str(LIB))
+    import shell_command
+
+    visited: list[str] = []
+
+    def record(executable: str, arguments: list[str]) -> None:
+        visited.append(executable)
+
+    shell_command.walk("git -c alias.inert='!inert-deny-marker get pods' inert", record)
+    assert visited == ["git", "inert-deny-marker"], visited
+    TESTS += 1
+
+    def deny_marker(executable: str, arguments: list[str]) -> None:
+        if executable == "inert-deny-marker":
+            raise shell_command.Denial("synthetic deny-list marker reached")
+
+    try:
+        shell_command.walk(
+            "git --attr-source HEAD -c alias.inert='!inert-deny-marker get pods' inert",
+            deny_marker,
+        )
+    except shell_command.Denial as denial:
+        assert "synthetic deny-list marker reached" in denial.message, denial.message
+    else:
+        raise AssertionError("a nested `!` alias command was not refused")
+    TESTS += 1
+
+    assert shell_command.git_aliases(["-c", "alias.st=status -s", "st"]) == {"st": "status -s"}
+    assert shell_command.git_aliases(["-calias.ci=commit", "ci"]) == {"ci": "commit"}
+    assert shell_command.git_aliases(["--attr-source", "HEAD", "status"]) == {}
+    assert shell_command.git_alias_shell_commands(["-c", "alias.x=!echo hi", "x"]) == ["echo hi"]
+    TESTS += 1
+
+    assert shell_command.shell_command_option(["-c", "echo hi"]) == 0
+    assert shell_command.shell_command_option(["-euo", "pipefail"]) == -1
+    assert shell_command.reads_stdin_as_script("bash", []) is True
+    assert shell_command.reads_stdin_as_script("bash", ["-s"]) is True
+    assert shell_command.reads_stdin_as_script("bash", ["s.sh"]) is False
+    assert shell_command.reads_stdin_as_script("bash", ["-c", "echo hi"]) is False
+    assert shell_command.reads_stdin_as_script("python3", []) is False
+    TESTS += 1
+
+    import git_command
+
+    Word = shell_command.Word
+    # A shell redirection inside a clause is not an argument to the command.
+    # `2>&1` reaches the clause as `2>` and `>/dev/null` as one token; a bare
+    # `>` takes the following token as its target. A quoted `">"` is a real
+    # argument and stays.
+    assert git_command.parse(["pr", "merge", "12", Word("2>")], "", set())[2] == ["pr", "merge", "12"]
+    assert git_command.parse(["pr", "merge", "12", Word(">/dev/null")], "", set())[2] == ["pr", "merge", "12"]
+    assert git_command.parse(["pr", "merge", "12", Word("2>/dev/null")], "", set())[2] == ["pr", "merge", "12"]
+    assert git_command.parse(["pr", "merge", "12", Word(">"), "/dev/null"], "", set())[2] == ["pr", "merge", "12"]
+    assert git_command.parse(["pr", "merge", "12", Word(">", True)], "", set())[2] == ["pr", "merge", "12", ">"]
+    # The same rule through the real tokenizer/walk path the hooks use.
+    parsed: list[list[str]] = []
+
+    def capture(executable: str, arguments: list[str]) -> None:
+        if executable == "gh":
+            parsed.append(git_command.parse(arguments, "", {"--subject", "--body-file", "--match-head-commit"})[2])
+
+    shell_command.walk('gh pr merge 12 --subject ">" --body-file /tmp/b 2>&1 | tail -5', capture)
+    assert parsed == [["pr", "merge", "12"]], parsed
+    TESTS += 1
+
+
 # --------------------------------------------------------------------------
 # Repository-specific cases — add yours below and register them in main()
 # --------------------------------------------------------------------------
@@ -2992,11 +3313,13 @@ def main() -> int:
     test_shell_stdin_scripts(policy)
     test_block_runtime(policy)
     test_runtime_cli_path(policy)
+    test_shell_command_runtime_parser()
     test_block_git_unsafe()
     test_branch_policy_full_git_hook_binds_push_and_local_history()
     test_branch_policy_full_git_hook_uses_pinned_policy_authoritatively()
     test_block_gh_unsafe()
     test_branch_policy_full_gh_hook_binds_origin_and_cd_context()
+    test_branch_policy_feature_integration_branches()
     test_block_attribution()
     test_block_attribution_push_and_message_sources()
     test_block_config_commentary(policy)

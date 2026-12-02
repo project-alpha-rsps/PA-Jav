@@ -33,7 +33,8 @@ Shape, with the defaults applied when a key is absent:
         "profile": "project-alpha-v1",
         "integrationBranch": "dev",
         "stableBranch": "main",
-        "protectedPaths": [".claude/**", ".github/workflows/**", "scripts/**"]
+        "protectedPaths": [".claude/**", ".github/workflows/**", "scripts/**"],
+        "featureIntegrationBranches": []   # optional exact long-lived feature branch names
       }
     }
 
@@ -112,7 +113,10 @@ def _branch_policy(value: Any, source: Path) -> dict[str, Any] | None:
         return None
     if not isinstance(value, dict):
         raise PolicyError(f"{source}: `branchPolicy` must be an object")
-    allowed = {"profile", "integrationBranch", "stableBranch", "protectedPaths"}
+    allowed = {
+        "profile", "integrationBranch", "stableBranch", "protectedPaths",
+        "featureIntegrationBranches",
+    }
     unknown = sorted(set(value) - allowed)
     if unknown:
         raise PolicyError(f"{source}: branchPolicy has unknown key(s): {', '.join(unknown)}")
@@ -125,6 +129,7 @@ def _branch_policy(value: Any, source: Path) -> dict[str, Any] | None:
     stable = _branch_name(value.get("stableBranch"), "stableBranch", source)
     if integration == stable:
         raise PolicyError(f"{source}: branchPolicy integrationBranch and stableBranch must differ")
+    features = _feature_branches(value.get("featureIntegrationBranches"), integration, stable, source)
     paths = value.get("protectedPaths", [])
     if not isinstance(paths, list) or any(not isinstance(path, str) or not path.strip() for path in paths):
         raise PolicyError(
@@ -151,7 +156,34 @@ def _branch_policy(value: Any, source: Path) -> dict[str, Any] | None:
         "integrationBranch": integration,
         "stableBranch": stable,
         "protectedPaths": tuple(paths),
+        "featureIntegrationBranches": features,
     }
+
+
+def _feature_branches(value: Any, integration: str, stable: str, source: Path) -> tuple[str, ...]:
+    """Validate the optional exact-name list of feature integration branches."""
+    if value is None:
+        return ()
+    field = "featureIntegrationBranches"
+    if not isinstance(value, list):
+        raise PolicyError(f"{source}: branchPolicy.{field} must be a list of exact branch names")
+    seen: set[str] = set()
+    for entry in value:
+        if not isinstance(entry, str) or not entry:
+            raise PolicyError(f"{source}: branchPolicy.{field} entries must be non-empty strings")
+        if any(char in entry for char in "*?[]"):
+            raise PolicyError(f"{source}: branchPolicy.{field} entries must be exact names, not globs")
+        _branch_name(entry, field, source)
+        if entry in (integration, stable):
+            raise PolicyError(
+                f"{source}: branchPolicy.{field} must not repeat integrationBranch or stableBranch"
+            )
+        if "main" in entry:
+            raise PolicyError(f"{source}: branchPolicy.{field} entries must not contain `main`")
+        if entry in seen:
+            raise PolicyError(f"{source}: branchPolicy.{field} entries must be distinct")
+        seen.add(entry)
+    return tuple(value)
 
 
 def _translate(pattern: str) -> str:

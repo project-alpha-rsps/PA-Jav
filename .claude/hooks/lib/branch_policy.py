@@ -34,6 +34,11 @@ def configured(hooks_dir: Path | str):
     return load(hooks_dir).branch_policy
 
 
+def _integration_branches(policy) -> tuple[str, ...]:
+    """Integration plus any sanctioned feature integration branches."""
+    return (policy["integrationBranch"], *policy.get("featureIntegrationBranches", ()))
+
+
 def deny_push(arguments: list[str], cwd: str | None, hooks_dir: Path) -> str | None:
     """Return a refusal for pushes into shared branches under the strict profile."""
     policy = configured(_hooks_for(cwd, hooks_dir))
@@ -117,7 +122,7 @@ def deny_push(arguments: list[str], cwd: str | None, hooks_dir: Path) -> str | N
         target = destination
     if not _safe_branch(target):
         return "branchPolicy refuses an invalid destination ref. Allowed next step: use one valid topic branch name or the documented stable refspec."
-    if target == policy["integrationBranch"]:
+    if target in _integration_branches(policy):
         return (
             "direct pushes to integration are prohibited. Allowed next step: open a reviewed squash "
             "PR to integration and bind the current head."
@@ -258,12 +263,8 @@ def deny_local_history(
         )
     from git_command import parse
 
-    shared_refs = {
-        policy["integrationBranch"],
-        policy["stableBranch"],
-        f"refs/heads/{policy['integrationBranch']}",
-        f"refs/heads/{policy['stableBranch']}",
-    }
+    guarded_names = (*_integration_branches(policy), policy["stableBranch"])
+    shared_refs = {*guarded_names, *(f"refs/heads/{name}" for name in guarded_names)}
     if subcommand == "branch":
         flags, longs, operands = parse(arguments, "uUt", {"--set-upstream-to", "--sort"})
         force_update = "f" in flags or "--force" in longs
@@ -291,7 +292,7 @@ def deny_local_history(
             "the repository and use a feature branch; do not modify shared history."
         )
     current = branch.stdout.strip()
-    if current not in (policy["integrationBranch"], policy["stableBranch"]):
+    if current not in guarded_names:
         return None
     return (
         f"branchPolicy forbids local {subcommand} history changes on shared branch `{current}`. "
@@ -421,7 +422,7 @@ def deny_pr_merge(arguments: list[str], cwd: str | None, hooks_dir: Path) -> str
             "all pull-request merge strategies into stable are prohibited. Allowed next step: use "
             "the documented exact-SHA non-force fast-forward promotion from integration."
         )
-    if base != policy["integrationBranch"]:
+    if base not in _integration_branches(policy):
         return (
             "branchPolicy permits routine feature pull requests only into integration. Allowed next "
             "step: retarget the reviewed PR to integration and rerun its checks."
