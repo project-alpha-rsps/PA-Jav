@@ -112,6 +112,14 @@ def run(payload_text: str) -> None:
                     "`git commit --no-verify` bypasses the pre-commit gate. Allowed next step: fix what the hook "
                     "reports instead of skipping it."
                 )
+            if "--allow-empty" in longs:
+                deny(
+                    "`git commit --allow-empty` creates a commit only to retrigger CI, which is a "
+                    "re-queue under \"Never re-queue CI to move it.\" in shared conduct. Allowed next "
+                    "step: make no empty commit; if GitHub never started a run for the head, follow "
+                    "\"A head GitHub never started\" in shared conduct, and otherwise report the "
+                    "unmet need and continue independent work."
+                )
         try:
             history_denial = deny_local_history(
                 name,

@@ -301,6 +301,64 @@ def deny_local_history(
     )
 
 
+_TRACKING_MERGE_HINT = (
+    "Allowed next step: confirm the repository, base and full PR head SHA, then use a local "
+    "branch tracking origin/<headRefName> (`git switch -c <name> --track origin/<headRefName>`) "
+    "at that exact head and pass the explicit PR number."
+)
+
+
+def _view_pr(ref: str, repository: str, cwd: str) -> dict | None:
+    try:
+        view = subprocess.run(
+            ["gh", "pr", "view", ref, "--repo", repository, "--json", "number,baseRefName,headRefName,headRefOid,headRepository,state"],
+            cwd=cwd,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        metadata = json.loads(view)
+        if isinstance(metadata, dict):
+            return metadata
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        pass
+    return None
+
+
+def _pr_matches(metadata: dict, ref: str, repository: str, head: str) -> bool:
+    head_repo = metadata.get("headRepository")
+    return (
+        metadata.get("state") == "OPEN"
+        and isinstance(head_repo, dict)
+        and head_repo.get("nameWithOwner") == repository
+        and metadata.get("headRefName") == ref
+        and metadata.get("headRefOid") == head
+    )
+
+
+def _tracked_origin_head(branch: str, cwd: str) -> str | None:
+    def values(key: str) -> list[str]:
+        return subprocess.run(
+            ["git", "config", "--null", "--get-all", f"branch.{branch}.{key}"],
+            cwd=cwd,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.split("\0")[:-1]
+
+    try:
+        if values("remote") != ["origin"]:
+            return None
+        merge = values("merge")
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        return None
+    if len(merge) == 1 and merge[0].startswith("refs/heads/"):
+        ref = merge[0].removeprefix("refs/heads/")
+        if ref != branch and _safe_branch(ref):
+            return ref
+    return None
+
+
 def deny_pr_merge(arguments: list[str], cwd: str | None, hooks_dir: Path) -> str | None:
     """Bind an integration merge to the actual open PR and its reviewed head."""
     if cwd is None:
@@ -334,6 +392,10 @@ def deny_pr_merge(arguments: list[str], cwd: str | None, hooks_dir: Path) -> str
             "next step: use an ordinary current-head reviewed PR merge without --auto or "
             "--delete-branch, and retain the source ref."
         )
+    unbound = (
+        "branchPolicy cannot bind this merge to an unambiguous current pull request and head. "
+        + _TRACKING_MERGE_HINT
+    )
     try:
         repository = _github_repository_from_origin(cwd)
         requested_repo = os.environ.get("GH_REPO")
@@ -365,32 +427,22 @@ def deny_pr_merge(arguments: list[str], cwd: str | None, hooks_dir: Path) -> str
             capture_output=True,
             text=True,
         ).stdout.strip()
-        view = subprocess.run(
-            ["gh", "pr", "view", branch, "--repo", repository, "--json", "number,baseRefName,headRefName,headRefOid,headRepository,state"],
-            cwd=cwd,
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout
-        metadata = json.loads(view)
-    except (OSError, subprocess.CalledProcessError, json.JSONDecodeError, ValueError):
-        return (
-            "branchPolicy cannot bind this merge to an unambiguous current pull request and head. "
-            "Allowed next step: inspect the open PR from its checked-out source branch and retry "
-            "only after repository, base and full head SHA are confirmed."
-        )
-    head_repo = (metadata.get("headRepository") or {}).get("nameWithOwner")
-    if (
-        metadata.get("state") != "OPEN"
-        or head_repo != repository
-        or metadata.get("headRefName") != branch
-        or metadata.get("headRefOid") != head
-    ):
-        return (
-            "branchPolicy requires this repository's open PR with the current checked-out source "
-            "branch and exact head SHA. Allowed next step: check out the PR source, fetch its head, "
-            "and inspect the actual repository metadata before retrying."
-        )
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        return unbound
+    metadata = _view_pr(branch, repository, cwd)
+    upstream_bound = False
+    if metadata is None or not _pr_matches(metadata, branch, repository, head):
+        ref = _tracked_origin_head(branch, cwd)
+        upstream = _view_pr(ref, repository, cwd) if ref is not None else None
+        if ref is None or upstream is None or not _pr_matches(upstream, ref, repository, head):
+            if metadata is None:
+                return unbound
+            return (
+                "branchPolicy requires this repository's open PR with the current checked-out source "
+                "branch and exact head SHA. " + _TRACKING_MERGE_HINT
+            )
+        metadata = upstream
+        upstream_bound = True
     from git_command import parse
 
     _, long_options, operands = parse(arguments, "", {"--match-head-commit", "--subject", "--body", "--body-file"})
@@ -398,9 +450,13 @@ def deny_pr_merge(arguments: list[str], cwd: str | None, hooks_dir: Path) -> str
     # attached to this checked-out source branch.
     targets = [word for word in operands if word not in ("pr", "merge")]
     target_numbers = [word for word in targets if word.isdigit()]
+    if upstream_bound and not targets:
+        return "branchPolicy requires an explicit PR number on a tracking branch. " + _TRACKING_MERGE_HINT
     if len(targets) > 1 or any(not word.isdigit() for word in targets) or (
         target_numbers and any(number != str(metadata.get("number")) for number in target_numbers)
     ):
+        if upstream_bound:
+            return "branchPolicy refuses a guessed or mismatched PR number. " + _TRACKING_MERGE_HINT
         return (
             "branchPolicy refuses a guessed or mismatched PR number. Allowed next step: omit the "
             "number to use the PR attached to this branch, then inspect the metadata and head."

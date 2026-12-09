@@ -35,6 +35,9 @@ Shape, with the defaults applied when a key is absent:
         "stableBranch": "main",
         "protectedPaths": [".claude/**", ".github/workflows/**", "scripts/**"],
         "featureIntegrationBranches": []   # optional exact long-lived feature branch names
+      },
+      "ciDispatch": {                      # optional; only these may be dispatched
+        "workflows": ["validate.yaml"]     # exact file names, no paths or globs
       }
     }
 
@@ -186,6 +189,35 @@ def _feature_branches(value: Any, integration: str, stable: str, source: Path) -
     return tuple(value)
 
 
+def _ci_dispatch(value: Any, source: Path) -> tuple[str, ...]:
+    """Validate the optional exact workflow-file allowlist for `gh workflow run`."""
+    if value is None:
+        return ()
+    if not isinstance(value, dict):
+        raise PolicyError(f"{source}: `ciDispatch` must be an object")
+    unknown = sorted(set(value) - {"workflows"})
+    if unknown:
+        raise PolicyError(f"{source}: ciDispatch has unknown key(s): {', '.join(unknown)}")
+    workflows = value.get("workflows", [])
+    if not isinstance(workflows, list):
+        raise PolicyError(f"{source}: ciDispatch.workflows must be a list of workflow file names")
+    seen: set[str] = set()
+    for entry in workflows:
+        if not isinstance(entry, str) or not entry:
+            raise PolicyError(f"{source}: ciDispatch.workflows entries must be non-empty strings")
+        if any(char in entry for char in "*?[]/") or not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9._-]*", entry
+        ):
+            raise PolicyError(
+                f"{source}: ciDispatch.workflows entries must be exact workflow file names, "
+                "not paths or globs"
+            )
+        if entry in seen:
+            raise PolicyError(f"{source}: ciDispatch.workflows entries must be distinct")
+        seen.add(entry)
+    return tuple(workflows)
+
+
 def _translate(pattern: str) -> str:
     """Glob to regex. `**` crosses separators, `*` and `?` do not."""
     out: list[str] = []
@@ -271,6 +303,7 @@ class Policy:
         if "branchPolicy" in data and data["branchPolicy"] is None:
             raise PolicyError(f"{source}: `branchPolicy` must be omitted or be an object")
         self.branch_policy = _branch_policy(data.get("branchPolicy"), source)
+        self.ci_dispatch_workflows: tuple[str, ...] = _ci_dispatch(data.get("ciDispatch"), source)
 
         identifiers = _section(data, "taskIdentifiers")
         self.task_prefixes: tuple[str, ...] = _strings(

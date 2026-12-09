@@ -21,6 +21,7 @@ catches it and emits its own prefixed deny message.
 from __future__ import annotations
 
 import fnmatch
+import functools
 import os
 import re
 import shlex
@@ -70,11 +71,30 @@ SIMPLE_WRAPPERS = {
 CLI_PATH_VARIABLE = "MULTICA_CLI_PATH"
 CLI_PATH_BASENAME = "multica"
 CLI_PATH_TAINT = "\x00cli-path-assigned"
+# An alias is a variable assigned the runtime path itself, used in a later
+# clause: `M="$MULTICA_CLI_PATH"; "$M" ...`. Only an assignment whose raw source
+# text is exactly one of these two spellings creates the alias: one double-quoted
+# span holding nothing else, bounded by whitespace or a command separator. A view
+# of the lexed value cannot tell whether a `$` expanded, so the raw text decides.
+CLI_PATH_ALIAS = re.compile(r"^\$(?:\{MULTICA_CLI_PATH\}|MULTICA_CLI_PATH)$")
+CLI_PATH_ALIAS_ASSIGNMENT = re.compile(
+    r"(?<![^\s;&|(){}])([A-Za-z_][A-Za-z0-9_]*)="
+    r'(?:"\$MULTICA_CLI_PATH"|"\$\{MULTICA_CLI_PATH\}")'
+    r"(?![^\s;&|(){}])"
+)
+CLI_PATH_ALIAS_QUOTED = "\x00cli-path-alias-quoted:"
 CLI_PATH_WRITE = re.compile(
     r"(?<![A-Za-z0-9_$])MULTICA_CLI_PATH(?:\[[^\]]*\])?\+?="
     r"|\b(?:export|declare|typeset|readonly|local|read|unset|env|printf|getopts|mapfile|readarray|for|select|let|eval)\b[^;&|\n]*(?<![A-Za-z0-9_$])MULTICA_CLI_PATH\b"
     r"|\$\{!?MULTICA_CLI_PATH[^}A-Za-z0-9_]"
-    r"|(?<![A-Za-z0-9_/$])(?:source|\.)(?=$|[\s;&|()])"
+)
+# A lone `.` or `source` is a source command only in command position. This
+# scan is run against the text with a proven literal data heredoc body masked,
+# so prose in that body never taints the runtime path.
+CLI_PATH_SOURCE = re.compile(
+    r"(?:^|[;&|({`])\s*(?:source|\.)(?=$|[\s;&|()])"
+    r"|(?:!|\b(?:then|do|else|elif|if|while|until|time|command|builtin|exec)\b)\s*(?:source|\.)(?=$|[\s;&|()])",
+    re.MULTILINE,
 )
 
 CLI_PATH_SEGMENT_SPLIT = re.compile(r"[;&|\n(){}`]")
@@ -206,11 +226,22 @@ class Word(str):
     brace expansion.
     """
 
-    __slots__ = ("literal",)
+    __slots__ = ("literal", "masked", "expanding")
 
-    def __new__(cls, text: str, literal: bool = False) -> "Word":
+    def __new__(
+        cls,
+        text: str,
+        literal: bool = False,
+        masked: str | None = None,
+        expanding: str | None = None,
+    ) -> "Word":
         word = super().__new__(cls, text)
         word.literal = literal
+        word.masked = text if masked is None else masked
+        # Bare and double-quoted text kept, single-quoted and escaped text masked:
+        # the characters Bash still expands. Without the view, the plain text
+        # stands in, which can only count more writes, never fewer.
+        word.expanding = text if expanding is None else expanding
         return word
 
 
@@ -255,7 +286,14 @@ def normalize_newlines(command: str) -> str:
 
 
 REDIRECT_OPERATOR = re.compile(r"(?:[0-9]+|&)?(?:>>|>\||>&|<>|>|<)")
-REDIRECT_WORD = re.compile(r"(?:[0-9]+|&)?(?:>>|>\||>&|<>|<<<|<<|>|<)")
+# A redirection word in command position: an optional file descriptor
+# (`9`), variable name (`{fd}`) or `&`, then one redirection operator. `<<`
+# and `<<<` are included because `strip_redirections` drops them as arguments;
+# `redirect_word_end` keeps them out of the command-word skip, where heredocs
+# and here-strings have their own handling.
+REDIRECT_WORD = re.compile(
+    r"^(?:\d+|\{[A-Za-z_][A-Za-z0-9_]*\}|&)?(?:>>|>\||>&|<>|<<<|<<|>|<)"
+)
 REDIRECT_DUP_TARGET = re.compile(r"[0-9]+-?|-")
 
 
@@ -363,10 +401,61 @@ def strip_redirections(arguments: list[str]) -> list[str]:
         if not match:
             kept.append(token)
             continue
-        if match.end() == len(token) and index < len(arguments):
+        if match.end() == len(token):
             # The operator has no target attached: the next token is its target.
-            index += 1
+            if (
+                str(token)[-1:] in (">", "<")
+                and index < len(arguments)
+                and str(arguments[index]) == "&"
+            ):
+                # `2>&1` reaches here as `2>`, `&`, `1`; all three belong to the
+                # redirection.
+                index = min(index + 2, len(arguments))
+            elif index < len(arguments):
+                index += 1
     return kept
+
+
+def redirect_word_end(tokens: list[str], index: int) -> int:
+    """Index just past a redirection word and its target, or `index` if none.
+
+    An operator with no attached target takes the next word as its target. A
+    quoted or escaped word is literal text: `'>f' kubectl` runs a command named
+    `>f`, so it is never skipped here. `<<` and `<<<` are heredocs and
+    here-strings, handled before tokenising; they are not skipped here either.
+    """
+    token = tokens[index]
+    match = REDIRECT_WORD.match(str(token))
+    if not match:
+        return index
+    # The masked token keeps an unquoted operator and blanks a quoted or
+    # escaped one, so `9>>"$HOME/x.lock"` is a redirect while `'>f'` is not.
+    if not REDIRECT_WORD.match(getattr(token, "masked", str(token))):
+        return index
+    if match.group().endswith(("<<<", "<<")):
+        return index
+    if match.end() < len(token):
+        return index + 1
+    # `2>&1` lexes as `2>`, `&`, `1`. The `&` belongs to the redirection when
+    # the operator ended in `>` or `<`; consume its target too.
+    if (
+        str(token)[-1:] in (">", "<")
+        and index + 1 < len(tokens)
+        and str(tokens[index + 1]) == "&"
+    ):
+        return min(index + 3, len(tokens))
+    return min(index + 2, len(tokens))
+
+
+def fd_dup_prefix(token: str) -> bool:
+    """True for `N>`/`N<`/`>`/`<` waiting for the `&` the lexer split off."""
+    text = str(token)
+    if not text or text[-1] not in "><":
+        return False
+    match = REDIRECT_WORD.match(text)
+    if not match or match.end() != len(text):
+        return False
+    return bool(REDIRECT_WORD.match(getattr(token, "masked", text)))
 
 
 def mask_literals(command: str) -> str:
@@ -394,6 +483,36 @@ def mask_literals(command: str) -> str:
             output.append(char)
             continue
         output.append(LITERAL_SENTINEL if quote else char)
+    return "".join(output)
+
+
+def mask_single_quoted(command: str) -> str:
+    """Mask single-quoted and escaped characters; keep bare and double-quoted text.
+
+    `mask_literals` cannot tell `"${NAME:=x}"` (which expands and assigns from a
+    double-quoted span) from a single-quoted or escaped copy. This view keeps
+    double-quoted content and masks only what Bash never expands.
+    """
+    output = []
+    quote = ""
+    escaped = False
+    for char in command:
+        if escaped:
+            output.append(LITERAL_SENTINEL)
+            escaped = False
+            continue
+        if char == "\\" and quote != "'":
+            output.append(char)
+            escaped = True
+            continue
+        if char in ("'", '"') and (not quote or quote == char):
+            quote = "" if quote else char
+            output.append(char)
+            continue
+        if quote == "'":
+            output.append(LITERAL_SENTINEL)
+            continue
+        output.append(char)
     return "".join(output)
 
 
@@ -512,7 +631,13 @@ def tokenize(command: str) -> list[Word]:
     masked = lex(mask_literals(normalized))
     if len(masked) != len(plain):
         return [Word(token) for token in plain]
-    return [Word(token, token != mask) for token, mask in zip(plain, masked)]
+    expanding = lex(mask_single_quoted(normalized))
+    if len(expanding) != len(plain):
+        expanding = plain
+    return [
+        Word(token, token != mask, mask, view)
+        for token, mask, view in zip(plain, masked, expanding)
+    ]
 
 
 def script_file_tokens(command: str) -> list[Word]:
@@ -529,6 +654,11 @@ def split_clauses(tokens: list[str]) -> list[list[str]]:
     clauses = []
     current: list[str] = []
     for token in tokens:
+        if token == "&" and current and fd_dup_prefix(current[-1]):
+            # `2>&1` reaches here as `2>`, `&`, `1`; the `&` is part of the
+            # redirection, not a background separator.
+            current.append(token)
+            continue
         if (
             token
             and not getattr(token, "literal", False)
@@ -542,6 +672,96 @@ def split_clauses(tokens: list[str]) -> list[list[str]]:
     if current:
         clauses.append(current)
     return clauses
+
+
+# Compound constructs that run their body in the current shell, but whose whole
+# command becomes a subshell when it is a pipeline stage or a background job.
+_COMPOUND_OPENERS = {"{": "brace", "if": "if", "for": "loop", "select": "loop", "while": "loop", "until": "loop", "case": "case"}
+_COMPOUND_CLOSERS = {"}": "brace", "fi": "if", "done": "loop", "esac": "case"}
+
+
+def split_clauses_with_context(tokens: list[str]) -> tuple[list[list[str]], list[bool]]:
+    """`split_clauses`, plus whether each clause runs in the current shell.
+
+    A clause is not current when it is inside `( … )`, is a pipeline stage, or is
+    a `&` background job. A compound body that is itself piped or backgrounded is
+    marked with it, so `{ M=…; } | cat` does not leave a marker in the parent.
+    """
+    clauses: list[list[str]] = []
+    contexts: list[bool] = []
+    current: list[str] = []
+    frames: list[tuple[str, int]] = []
+    depth = 0
+    start_depth = 0
+    clause_pipeline = False
+    next_pipeline = False
+
+    def flush(is_background: bool = False) -> tuple[int, object] | None:
+        nonlocal current, clause_pipeline
+        if not current:
+            return None
+        index = len(clauses)
+        first_token = current[0]
+        clauses.append(current)
+        contexts.append(start_depth == 0 and not clause_pipeline and not is_background)
+        current = []
+        clause_pipeline = False
+        return index, first_token
+
+    for token in tokens:
+        if token == "&" and current and fd_dup_prefix(current[-1]):
+            current.append(token)
+            continue
+        if (
+            token
+            and not getattr(token, "literal", False)
+            and all(char in ";&|()" for char in token)
+        ):
+            text = str(token)
+            flushed = flush(is_background=(text == "&"))
+            if flushed is not None:
+                index, first_token = flushed
+                if not getattr(first_token, "literal", False):
+                    first = str(first_token)
+                    opener = _COMPOUND_OPENERS.get(first)
+                    if opener:
+                        frames.append((opener, index))
+                    closer = _COMPOUND_CLOSERS.get(first)
+                    if closer:
+                        for position in range(len(frames) - 1, -1, -1):
+                            if frames[position][0] == closer:
+                                _, frame_start = frames.pop(position)
+                                if text in ("|", "|&", "&"):
+                                    for clause_index in range(frame_start, index + 1):
+                                        contexts[clause_index] = False
+                                break
+            if text in ("|", "|&"):
+                if flushed is not None:
+                    contexts[flushed[0]] = False
+                next_pipeline = True
+            elif text == "&":
+                if flushed is not None:
+                    contexts[flushed[0]] = False
+                next_pipeline = False
+            elif text == "(":
+                depth += 1
+                next_pipeline = False
+            elif text == ")":
+                depth = max(0, depth - 1)
+                next_pipeline = False
+            else:
+                next_pipeline = False
+            start_depth = depth
+            clause_pipeline = next_pipeline
+            next_pipeline = False
+        else:
+            if not current:
+                start_depth = depth
+                clause_pipeline = next_pipeline
+                next_pipeline = False
+            current.append(token)
+    flush()
+    return clauses, contexts
 
 
 def validation_preserves_status(
@@ -655,6 +875,10 @@ def command_index(tokens: list[str], variables: dict[str, str] | None = None) ->
     i = 0
     while i < len(tokens):
         token = tokens[i]
+        redirect_end = redirect_word_end(tokens, i)
+        if redirect_end != i:
+            i = redirect_end
+            continue
         name = token.rsplit("/", 1)[-1]
         if ENV_ASSIGN.match(token):
             i += 1
@@ -737,12 +961,224 @@ def lookup_only(arguments: list[str]) -> bool:
     return False
 
 
-def record_assignments(tokens: list[str], variables: dict[str, str]) -> None:
+def cli_path_write_pattern(name: str) -> re.Pattern[str]:
+    """The `CLI_PATH_WRITE` forms, applied to one variable name."""
+    bare = re.escape(name)
+    return re.compile(
+        r"(?<![A-Za-z0-9_$])" + bare + r"(?:\[[^\]]*\])?\+?="
+        r"|\b(?:export|declare|typeset|readonly|local|read|unset|env|printf|getopts|mapfile|readarray|for|select|let|eval)\b[^;&|\n]*(?<![A-Za-z0-9_$])" + bare + r"\b"
+        r"|\$\{!?" + bare + r"[^}A-Za-z0-9_]"
+        r"|\bprintf\b[^;&|\n]*-v" + bare + r"\b"
+        r"|(?<![A-Za-z0-9_/$])(?:source|\.)(?=$|[\s;&|()])"
+    )
+
+
+# A nameref makes a name an alias for another variable, which the tracker does
+# not follow; any such declaration fails the whole command closed.
+CLI_PATH_NAMEREF = re.compile(r"\b(?:declare|local|typeset)\b[^;&|\n]*\s-[A-Za-z]*n")
+
+
+@functools.lru_cache(maxsize=512)
+def variable_nonplain_write_pattern(name: str) -> re.Pattern[str]:
+    """Write forms to `name` the tracker does not model as a plain assignment.
+
+    Covers the assignment builtins (`select` and `let` included), `NAME+=`,
+    `NAME[...]=`, arithmetic `(( NAME = … ))`, `wait -p NAME`, `coproc NAME`,
+    and the attached `printf -vNAME` (the separate form is caught by the builtin
+    branch). Sourcing, which can rebind any name, is recognised only as a
+    command head by `variable_command_word_taint`, so a `.` argument such as
+    `git add .` marks nothing.
+    """
+    bare = re.escape(name)
+    return re.compile(
+        r"(?<![A-Za-z0-9_$])" + bare + r"\+="
+        r"|(?<![A-Za-z0-9_$])" + bare + r"\[[^\]]*\]\+?="
+        r"|\b(?:for|select|read|mapfile|readarray|getopts|declare|typeset|local|export|readonly|unset|let|eval)\b[^;&|\n]*(?<![A-Za-z0-9_$])" + bare + r"\b"
+        r"|\bprintf\b[^;&|\n]*-v\s*(?<![A-Za-z0-9_$])" + bare + r"\b"
+        r"|\bprintf\b[^;&|\n]*-v" + bare + r"\b"
+        r"|\bwait\b[^;&|\n]*-p\s*(?<![A-Za-z0-9_$])" + bare + r"\b"
+        r"|\bwait\b[^;&|\n]*-p" + bare + r"\b"
+        r"|\bcoproc\b[^;&|\n]*(?<![A-Za-z0-9_$])" + bare + r"\b"
+        r"|\(\([^)]*(?<![A-Za-z0-9_$])" + bare + r"\b\s*(?:\+\+|--|[-+*/%]?=)"
+    )
+
+
+@functools.lru_cache(maxsize=512)
+def variable_default_write_pattern(name: str) -> re.Pattern[str]:
+    """`${NAME:=…}` / `${NAME=…}`, which assign whether bare or double-quoted."""
+    return re.compile(r"\$\{!?" + re.escape(name) + r":?=")
+
+
+def variable_command_word_taint(command: str) -> str | None:
+    """Why any variable may be rebound unseen: `computed`, `source` or `eval`.
+
+    `None` when no computed name, source, dot or eval appears in `command`. A
+    sourced file or an `eval` is named first, so the refusal can point to the
+    route that recovers from it.
+    """
+    computed = computed_cli_path_rebind(mask_literal_data_heredoc_body(command))
+    masked = mask_literals(command)
+    for segment in CLI_PATH_SEGMENT_SPLIT.split(masked):
+        words = segment.split()
+        while words:
+            first = words[0].lstrip("\\").strip("'\"")
+            if first in CLI_PATH_LEADING_KEYWORDS or first in ("builtin", "command"):
+                words = words[1:]
+                if first == "command":
+                    while words and words[0] in ("-p", "-v", "-V", "--"):
+                        words = words[1:]
+            elif ENV_ASSIGN.match(words[0]):
+                words = words[1:]
+            else:
+                break
+        if not words:
+            continue
+        head = words[0].lstrip("\\").strip("'\"")
+        if head in ("source", "."):
+            return "source"
+        if head == "eval":
+            return "eval"
+    return "computed" if computed else None
+
+
+# State the tracker carries into every nested walk through `variables.copy()`.
+# A name some write the tracker does not model has rewritten holds the
+# sentinel, which no check resolves; the all-names key holds the reason any
+# name may have been rewritten unseen.
+VARIABLE_REWRITTEN = "$\x00rewritten"
+VARIABLE_TAINT_ALL = "\x00variable-taint-all"
+VARIABLE_REF_NAME = re.compile(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)")
+VARIABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+ARITHMETIC_WRITE_OP = re.compile(r"\+\+|--|[-+*/%]?=")
+ARITHMETIC_STEP = re.compile(r"(?:\+\+|--)?([A-Za-z_][A-Za-z0-9_]*)(?:\+\+|--)")
+
+
+def taint_clause_writes(clause: list[str], variables: dict[str, str], names: Iterable[str]) -> None:
+    """Record in `variables` the writes in one clause the tracker does not model.
+
+    Clauses are visited in shell order, so a rewrite marks the name from that
+    point on and a later plain assignment replaces the mark, as Bash would.
+    """
+    masked_text = " ".join(getattr(token, "masked", str(token)) for token in clause)
+    expanding_text = " ".join(getattr(token, "expanding", str(token)) for token in clause)
+    reason = variable_command_word_taint(" ".join(shlex.quote(str(token)) for token in clause))
+    if reason is None and CLI_PATH_NAMEREF.search(masked_text):
+        reason = "nameref"
+    if reason is not None and VARIABLE_TAINT_ALL not in variables:
+        variables[VARIABLE_TAINT_ALL] = reason
+    # `(( NAME = … ))` reaches here with its `((`/`))` split off, as a clause
+    # that starts with the bare name and an arithmetic operator.
+    words = [str(token) for token in clause]
+    arithmetic_target = None
+    if words and VARIABLE_NAME.fullmatch(words[0]) and len(words) > 1 and ARITHMETIC_WRITE_OP.fullmatch(words[1]):
+        arithmetic_target = words[0]
+    elif words and ARITHMETIC_STEP.fullmatch(words[0]):
+        arithmetic_target = ARITHMETIC_STEP.fullmatch(words[0]).group(1)
+    # A name assigned earlier in this command, and never spelled `$NAME`, can
+    # still reach a nested shell through another variable.
+    candidates = set(names) | {name for name in variables if not name.startswith("\x00")}
+    if arithmetic_target is not None:
+        candidates.add(arithmetic_target)
+    for name in candidates:
+        if name == arithmetic_target or variable_nonplain_write_pattern(name).search(masked_text) or variable_default_write_pattern(
+            name
+        ).search(expanding_text):
+            variables[name] = VARIABLE_REWRITTEN
+            variables.pop(CLI_PATH_ALIAS_QUOTED + name, None)
+
+
+def variable_taint_refusal(token: str, reason: str | None) -> None:
+    """Refuse a variable command word some unmodelled write may have rebound."""
+    if reason == "source":
+        uninspectable(
+            f"cannot safely resolve dynamic executable `{token}`: a `source` or `.` in this command can rebind any variable. "
+            "Allowed next step: name the permitted executable literally so it can be checked, or run the sourced setup and the variable command in separate calls; "
+            "no route is granted to run a blocked executable."
+        )
+    uninspectable(f"cannot safely resolve dynamic executable `{token}`. Allowed next step: name the permitted executable literally so it can be checked; no route is granted to run a blocked executable.")
+
+
+def alias_assignment_names(command: str, clauses: list[list[str]]) -> set[str]:
+    """Names an alias marker may be set for, from the command's raw text.
+
+    The raw assignment must be one double-quoted span, `NAME="$MULTICA_CLI_PATH"`
+    or `NAME="${MULTICA_CLI_PATH}"`, starting an unquoted shell word. A name is
+    eligible only when every such span is the only write to it in the command:
+    any other assignment, builtin rebinding or computed-name rebind drops it, so
+    an alias never outlives a later write. The equal-count check keeps a hidden
+    alias-shaped spelling from pairing with an allowlisted span.
+    """
+    exact: dict[str, list[tuple[int, int]]] = {}
+    # `mask_literals` is same-width, so an offset in `masked` is the same offset
+    # in `command`. A match counts only when it starts an unquoted word in the
+    # shell's own reading: text sitting inside another word's quotes, or after
+    # an escaped character, is not an assignment.
+    masked = mask_literals(command)
+    boundaries = set(" \t\n;&|(){}")
+    for match in CLI_PATH_ALIAS_ASSIGNMENT.finditer(command):
+        start, end = match.start(), match.end()
+        name = match.group(1)
+        if start > 0:
+            before = command[start - 1]
+            if before not in boundaries or masked[start - 1] != before:
+                continue
+        name_eq = start + len(name) + 1
+        if masked[start:name_eq] != command[start:name_eq]:
+            continue
+        if command[name_eq] != '"' or masked[name_eq] != '"':
+            continue
+        if command[end - 1] != '"' or masked[end - 1] != '"':
+            continue
+        # The value between the delimiters must be inside the quotes, so the
+        # mask blanks it. A closing/opening pair that merely looks adjacent in
+        # the raw text would leave it unmasked.
+        if any(char != LITERAL_SENTINEL for char in masked[name_eq + 1 : end - 1]):
+            continue
+        exact.setdefault(name, []).append((start, end))
+    if not exact:
+        return set()
+    # A computed name can rebind any variable without spelling it.
+    if computed_cli_path_rebind(mask_literal_data_heredoc_body(command)) or computed_cli_path_rebind(command):
+        return set()
+    clean: set[str] = set()
+    for name, spans in exact.items():
+        write_pattern = cli_path_write_pattern(name)
+        if all(
+            any(start <= write.start() and write.end() <= end for start, end in spans)
+            for write in write_pattern.finditer(command)
+        ):
+            clean.add(name)
+    shaped: dict[str, int] = {}
+    for clause in clauses:
+        for token in clause:
+            if not ENV_ASSIGN.match(token):
+                continue
+            name, value = token.split("=", 1)
+            if CLI_PATH_ALIAS.fullmatch(value):
+                shaped[name] = shaped.get(name, 0) + 1
+    return {name for name in clean if len(exact[name]) == shaped.get(name, 0)}
+
+
+def record_assignments(
+    tokens: list[str], variables: dict[str, str], alias_names: frozenset[str] | None = None
+) -> None:
     for token in tokens:
         if not ENV_ASSIGN.match(token):
             continue
         name, value = token.split("=", 1)
         variables[name] = value
+        if alias_names is None:
+            # A non-current-shell clause does not touch the parent's marker.
+            continue
+        marker = CLI_PATH_ALIAS_QUOTED + name
+        if (
+            name != CLI_PATH_VARIABLE
+            and name in alias_names
+            and CLI_PATH_ALIAS.fullmatch(value)
+        ):
+            variables[marker] = "1"
+        else:
+            variables.pop(marker, None)
 
 
 def join_line_continuations(command: str) -> str:
@@ -763,7 +1199,14 @@ def resolve_cli_path(token: str, variables: dict[str, str]) -> str:
     deny(f"cannot safely resolve dynamic executable `{token}`. Allowed next step: name the permitted executable literally so it can be checked; no route is granted to run a blocked executable.")
 
 
-def resolve_executable(token: str, variables: dict[str, str], blocked_names: Iterable[str]) -> str:
+def resolve_executable(token: str, variables: dict[str, str], blocked_names: Iterable[str], earlier: dict[str, str] | None = None, write_view: str | None = None, write_view_default: str | None = None, all_unresolvable: str | None = None) -> str:
+    """`earlier` is the variable state before the clause's own prefix assignments.
+
+    `write_view` and `write_view_default` are the command with quotes masked and
+    with only single-quoted/escaped text masked; a name written in a form the
+    tracker does not model is rejected. `all_unresolvable` fails every variable
+    command word closed (computed names, source, dot, eval, nameref).
+    """
     blocked = frozenset(blocked_names)
     # A quoted word is neither brace-expanded nor globbed; its text is the name
     # that runs. A value that came from a variable is not quoted, so the checks
@@ -778,9 +1221,36 @@ def resolve_executable(token: str, variables: dict[str, str], blocked_names: Ite
         if not match:
             break
         name = match.group(1) or match.group(2)
+        # The reason any name may be rewritten, from this command's text or
+        # carried in the state from an enclosing one.
+        taint_reason = (all_unresolvable if write_view is not None else None) or variables.get(VARIABLE_TAINT_ALL)
+        if taint_reason:
+            variable_taint_refusal(token, taint_reason)
+        if variables.get(name) == VARIABLE_REWRITTEN:
+            variable_taint_refusal(token, None)
+        if write_view is not None and (
+            variable_nonplain_write_pattern(name).search(write_view)
+            or (
+                write_view_default is not None
+                and variable_default_write_pattern(name).search(write_view_default)
+            )
+        ):
+            uninspectable(f"cannot safely resolve dynamic executable `{token}`. Allowed next step: name the permitted executable literally so it can be checked; no route is granted to run a blocked executable.")
         if name in seen or name not in variables:
             uninspectable(f"cannot safely resolve dynamic executable `{token}`. Allowed next step: name the permitted executable literally so it can be checked; no route is granted to run a blocked executable.")
         seen.add(name)
+        alias = CLI_PATH_ALIAS.fullmatch(variables[name])
+        if (
+            alias
+            and earlier is not None
+            and earlier.get(name) == variables[name]
+            and variables.get(CLI_PATH_ALIAS_QUOTED + name)
+        ):
+            # An earlier clause assigned the quoted CLI path to this variable:
+            # resolve it the way the direct reference is resolved, with the same
+            # taint checks.
+            token, literal = resolve_cli_path(variables[name], variables), True
+            break
         token = variables[name]
         literal = False
     if "$" in token or not token or any(char.isspace() for char in token):
@@ -1208,7 +1678,19 @@ CASE_PATTERN = re.compile(r"^\s*\(?[^\s()$`'\"=]+(?:\s*\|\s*[^\s()$`'\"=]+)*\)")
 
 
 def walk_script(script, visit, blocked_names, variables, assignments, seen) -> None:
-    """Walk text read from shell stdin, preserving nested heredocs as data."""
+    """Walk text read from shell stdin, preserving nested heredocs as data.
+
+    A body a shell runs is inspected like a `bash -c` string: an `Uninspectable`
+    raised anywhere in the body refuses the whole command, never only the
+    offending line. Before this, the per-line fallback dropped a line whose
+    `walk` raised `Uninspectable`, so a denial inside `bash <<E ... E` was
+    silently lost — the heredoc-body fail-open this fix removes.
+
+    The whole body is walked first. If that raises, every line is still walked
+    once so an evidence-searching caller (a `gh pr merge` in a script file, which
+    treats an uninspectable script as no evidence) sees every parseable line;
+    then the original denial is re-raised, so the execution guard fails closed.
+    """
     nested_scripts: list[str] = []
     text, expanding = strip_heredocs(script, nested_scripts)
     for body in expanding:
@@ -1227,9 +1709,11 @@ def walk_script(script, visit, blocked_names, variables, assignments, seen) -> N
         depth -= len(re.findall(r"(?:^|[\s;])esac(?:$|[\s;])", masked))
         depth = max(depth, 0)
         lines.append(line)
+    failure: Uninspectable | None = None
     try:
         walk("\n".join(lines), visit, blocked_names, variables, assignments, seen)
-    except Uninspectable:
+    except Uninspectable as exc:
+        failure = exc
         for line in lines:
             try:
                 walk(line, visit, blocked_names, variables, assignments, seen)
@@ -1237,6 +1721,8 @@ def walk_script(script, visit, blocked_names, variables, assignments, seen) -> N
                 continue
     for nested in nested_scripts:
         walk_script(nested, visit, blocked_names, variables, assignments, seen)
+    if failure is not None:
+        raise failure
 
 
 def walk(
@@ -1259,14 +1745,21 @@ def walk(
         arithmetic_assignments = {}
     if arithmetic_seen is None:
         arithmetic_seen = set()
+    raw_command = command
     # Conservative taint scan: quote/escape spelling must not hide a write or
     # source. It affects only the special runtime reference, never other
     # variable resolution. Nested strings are rescanned as wrappers unwrap them.
     taint_text = join_line_continuations(command)
+    # A proven quoted `cat > FILE <<'DELIM'` body is literal data: it is
+    # masked before the lone `.`/`source` scan, matching the runtime baseline.
+    masked_text = mask_literal_data_heredoc_body(taint_text)
+    strip_quotes = str.maketrans("", "", "'\"\\")
     if (
         CLI_PATH_WRITE.search(taint_text)
-        or CLI_PATH_WRITE.search(taint_text.translate(str.maketrans("", "", "'\"\\")))
-        or computed_cli_path_rebind(mask_literal_data_heredoc_body(taint_text))
+        or CLI_PATH_WRITE.search(taint_text.translate(strip_quotes))
+        or CLI_PATH_SOURCE.search(masked_text)
+        or CLI_PATH_SOURCE.search(masked_text.translate(strip_quotes))
+        or computed_cli_path_rebind(masked_text)
     ):
         variables[CLI_PATH_TAINT] = "1"
     shell_bodies: list[str] = []
@@ -1301,7 +1794,18 @@ def walk(
         )
     command = strip_leading_redirects(command)
 
-    clauses = split_clauses(tokenize(command))
+    clauses, clause_contexts = split_clauses_with_context(tokenize(command))
+    alias_names = frozenset(alias_assignment_names(command, clauses))
+    write_view = mask_literals(command)
+    write_view_default = mask_single_quoted(command)
+    all_unresolvable = variable_command_word_taint(command) or (
+        "nameref" if CLI_PATH_NAMEREF.search(write_view) else None
+    )
+    # Every name this command could read as a command word, here or in a nested
+    # command string, plus every name the state already tracks.
+    taint_names = set(VARIABLE_REF_NAME.findall(raw_command)) | {
+        name for name in variables if not name.startswith("\x00")
+    }
     if all_bodies and not shell_bodies:
         # A heredoc is data until a shell reads it: `bash <<E` runs the body
         # although the opening clause's partial text did not identify a shell.
@@ -1313,12 +1817,14 @@ def walk(
                 shell_bodies.extend(all_bodies)
                 break
 
-    for clause in clauses:
-        record_assignments(clause, variables)
+    for clause, current_shell in zip(clauses, clause_contexts):
+        earlier = dict(variables)
+        record_assignments(clause, variables, alias_names if current_shell else None)
+        taint_clause_writes(clause, variables, taint_names)
         index = command_index(clause, variables)
         if index < 0:
             continue
-        executable = resolve_executable(clause[index], variables, blocked_names)
+        executable = resolve_executable(clause[index], variables, blocked_names, earlier, write_view, write_view_default, all_unresolvable)
         remaining = clause[index + 1 :]
         visit(executable, remaining)
 

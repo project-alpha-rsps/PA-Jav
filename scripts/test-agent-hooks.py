@@ -961,6 +961,131 @@ def test_block_gh_unsafe() -> None:
     run_hook("block-gh-unsafe.sh", bash("gh auth token"), 2, "GitHub credentials")
 
 
+def test_block_gh_unsafe_workflow_dispatch() -> None:
+    """Only a listed workflow dispatch is admitted; every other form is refused."""
+    def fixture(raw: str, ci_dispatch, branch_policy=None) -> Path:
+        hooks = Path(raw) / ".claude" / "hooks"
+        hooks.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(HOOKS, hooks)
+        path = hooks / "policy.json"
+        policy = json.loads(path.read_text(encoding="utf-8"))
+        policy["repository"] = "fixture"
+        if ci_dispatch is None:
+            policy.pop("ciDispatch", None)
+        else:
+            policy["ciDispatch"] = ci_dispatch
+        if branch_policy is not None:
+            policy["branchPolicy"] = branch_policy
+        path.write_text(json.dumps(policy, indent=2) + "\n", encoding="utf-8")
+        return hooks
+
+    def dispatch(hooks: Path, project: Path, command: str, expected: int, *messages: str) -> None:
+        run_hook(
+            "block-gh-unsafe.sh",
+            bash(command),
+            expected,
+            *messages,
+            silent=expected == 0,
+            hooks_dir=hooks,
+            project_dir=project,
+        )
+
+    # With no ciDispatch every dispatch is refused. The fixture drops the key, so these cases hold
+    # in an adopter whatever its own policy.json lists.
+    with tempfile.TemporaryDirectory() as raw:
+        hooks = fixture(raw, None)
+        project = Path(raw)
+        for command in (
+            "gh workflow run gradle-check.yaml --ref agent/x/y",
+            "gh workflow run gradle-check.yaml --ref=refs/heads/agent/x/y",
+            "gh workflow run gradle-check.yaml -r agent/x/y",
+            "gh workflow run gradle-check.yaml -ragent/x/y",
+        ):
+            dispatch(hooks, project, command, 2, "ciDispatch.workflows")
+
+        for command in (
+            "gh workflow run gradle-check.yaml",
+            "gh workflow run gradle-check.yaml --ref main",
+            "gh workflow run gradle-check.yaml --ref master",
+            "gh workflow run gradle-check.yaml --ref dev",
+            "gh workflow run gradle-check.yaml --ref develop",
+            "gh workflow run gradle-check.yaml --ref refs/tags/v1",
+            "gh workflow run gradle-check.yaml --ref 7af61ba2a0f34afa25901cf0138f99a14ca39d57",
+            "gh workflow run gradle-check.yaml --ref $VAR",
+            "gh workflow run gradle-check.yaml --ref `git branch`",
+            "gh workflow run a.yaml b.yaml --ref agent/x/y",
+            "gh workflow run gradle-check.yaml --ref agent/x/y -f x=y",
+            "gh workflow run gradle-check.yaml --ref agent/x/y --json",
+            "gh workflow run gradle-check.yaml --ref agent/x/y -R other/repo",
+            "GH_REPO=o/r gh workflow run gradle-check.yaml --ref agent/x/y",
+            "git status && gh workflow run gradle-check.yaml --ref agent/x/y",
+            "gh workflow run a.yaml --ref agent/x/y; gh workflow run b.yaml --ref agent/x/y",
+            "for i in 1; do gh workflow run gradle-check.yaml --ref agent/x/y; done",
+            "xargs gh workflow run gradle-check.yaml --ref agent/x/y",
+            "bash -c 'gh workflow run gradle-check.yaml --ref agent/x/y'",
+            "gh workflow disable gradle-check.yaml",
+        ):
+            dispatch(hooks, project, command, 2)
+
+    run_hook("block-gh-unsafe.sh", bash("gh pr reopen 1"), 2, "re-queue")
+    run_hook("block-gh-unsafe.sh", bash("gh pr close 1"), 0, silent=True)
+    run_hook("block-git-unsafe.sh", bash("git commit --allow-empty -m x"), 2, "allow-empty")
+    run_hook("block-git-unsafe.sh", bash("git commit --allow-empty-message -m ''"), 0, silent=True)
+
+    with tempfile.TemporaryDirectory() as raw:
+        hooks = fixture(
+            raw,
+            {"workflows": ["gradle-check.yaml"]},
+            {
+                "profile": "project-alpha-v1",
+                "integrationBranch": "integration",
+                "stableBranch": "release",
+                "protectedPaths": [".claude/**", ".github/workflows/**", "scripts/**"],
+                "featureIntegrationBranches": ["feature/rev-candidate"],
+            },
+        )
+        project = Path(raw)
+        for command in (
+            "gh workflow run gradle-check.yaml --ref feature/topic",
+            "gh workflow run gradle-check.yaml --ref=refs/heads/agent/x/y",
+            "gh workflow run gradle-check.yaml -r agent/x/y",
+            "gh workflow run gradle-check.yaml -ragent/x/y",
+        ):
+            dispatch(hooks, project, command, 0)
+        dispatch(hooks, project, "gh workflow run release.yaml --ref agent/x/y", 2, "ciDispatch.workflows")
+        for ref in ("integration", "release", "feature/rev-candidate"):
+            dispatch(hooks, project, f"gh workflow run gradle-check.yaml --ref {ref}", 2, "branchPolicy")
+        for command in (
+            "gh workflow run gradle-check.yaml --ref agent/x/y -f x=y",
+            "gh workflow run gradle-check.yaml --ref agent/x/y --json",
+            "gh workflow run gradle-check.yaml --ref agent/x/y -R other/repo",
+            "git status && gh workflow run gradle-check.yaml --ref agent/x/y",
+            "gh workflow run gradle-check.yaml --ref agent/x/y; gh workflow run gradle-check.yaml --ref agent/x/y",
+            "bash -c 'gh workflow run gradle-check.yaml --ref agent/x/y'",
+        ):
+            dispatch(hooks, project, command, 2)
+
+    with tempfile.TemporaryDirectory() as raw:
+        hooks = fixture(raw, {"workflows": []})
+        dispatch(hooks, Path(raw), "gh workflow run gradle-check.yaml --ref agent/x/y", 2, "ciDispatch.workflows")
+
+    for label, ci_dispatch in (
+        ("unknown key", {"workflows": ["ci.yaml"], "extra": []}),
+        ("glob", {"workflows": ["*.yaml"]}),
+        ("path", {"workflows": [".github/workflows/ci.yaml"]}),
+        ("non-list", {"workflows": "ci.yaml"}),
+        ("non-string", {"workflows": [1]}),
+        ("duplicate", {"workflows": ["ci.yaml", "ci.yaml"]}),
+    ):
+        with tempfile.TemporaryDirectory() as raw:
+            hooks = fixture(raw, ci_dispatch)
+            try:
+                load(hooks)
+            except PolicyError:
+                continue
+            raise AssertionError(f"ciDispatch {label} was accepted")
+
+
 def test_branch_policy_full_gh_hook_binds_origin_and_cd_context() -> None:
     """The merge hook queries the origin repo for the command's effective cwd."""
     with tempfile.TemporaryDirectory() as raw:
@@ -1160,6 +1285,104 @@ def test_branch_policy_full_gh_hook_binds_origin_and_cd_context() -> None:
                 "large.sh", "depth5.sh",
             ):
                 run_merge(repo_a, head_a, f"bash {name}", 0, silent=True)
+
+
+        check_branch_policy_tracking_merge(repo_b, head_b, fake_bin)
+
+
+def check_branch_policy_tracking_merge(repo: Path, head: str, fake_bin: Path) -> None:
+    log = fake_bin / "gh-argv.jsonl"
+    (fake_bin / "gh").write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, sys\n"
+        "args = sys.argv[1:]\n"
+        "with open(os.environ['GH_ARGV_LOG'], 'a') as log:\n"
+        "    log.write(json.dumps(args) + '\\n')\n"
+        "if args[:2] == ['repo', 'view']:\n"
+        "    print(args[2])\n"
+        "elif args[:2] == ['pr', 'view']:\n"
+        "    table = json.loads(os.environ['FAKE_PRS'])\n"
+        "    ref = args[2]\n"
+        "    pr = next((p for p in table.values() if str(p['number']) == ref), None) "
+        "if ref.isdigit() else table.get(ref)\n"
+        "    if pr is None:\n"
+        "        raise SystemExit('no pull requests found')\n"
+        "    print(json.dumps(pr))\n"
+        "else:\n"
+        "    raise SystemExit('unexpected gh command')\n",
+        encoding="utf-8",
+    )
+    pr = {
+        "number": 7, "headRefName": "feature/topic", "headRefOid": head,
+        "headRepository": {"nameWithOwner": "owner/repo-b"},
+        "state": "OPEN", "baseRefName": "dev",
+    }
+    other = dict(pr, number=8, headRefName="feature/other")
+    flags = f"--squash --match-head-commit {head}"
+    good_config = ("origin", ("refs/heads/feature/topic",))
+
+    def config(remote, refs):
+        for key, values in (("remote", (remote,) if remote else ()), ("merge", refs)):
+            name = f"branch.lead/merge.{key}"
+            subprocess.run(["git", "config", "--unset-all", name], cwd=repo, check=False)
+            for value in values:
+                _git(repo, "config", "--add", name, value)
+
+    def run(args, reason="", *, changes=None, env=None, hint=False):
+        log.write_text("", encoding="utf-8")
+        run_hook(
+            "block-gh-unsafe.sh",
+            {"tool_name": "Bash", "tool_input": {"command": f"gh pr merge {args}"},
+             "cwd": str(repo)},
+            2 if reason else 0,
+            *((reason, "Allowed next step:") if reason else ()),
+            *(("git switch -c <name> --track origin/<headRefName>",) if hint else ()),
+            silent=not reason,
+            hooks_dir=repo / ".claude" / "hooks", project_dir=repo,
+            env={"PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+                 "GH_ARGV_LOG": str(log), "FAKE_PRS": json.dumps({
+                     "feature/topic": dict(pr, **(changes or {})), "feature/other": other,
+                 }), **(env or {})},
+        )
+        return [args for line in log.read_text(encoding="utf-8").splitlines()
+                if (args := json.loads(line))[:2] == ["pr", "view"]]
+
+    calls = run(flags)
+    assert [args[2] for args in calls] == ["feature/topic"], calls
+    _git(repo, "checkout", "-qb", "lead/merge")
+    config(*good_config)
+    calls = run(f"7 {flags}")
+    assert [args[2:5] for args in calls] == [
+        ["lead/merge", "--repo", "owner/repo-b"],
+        ["feature/topic", "--repo", "owner/repo-b"],
+    ], calls
+
+    for remote, refs in (
+        (None, ()), ("fork", good_config[1]), (".", good_config[1]),
+        ("origin", ("refs/pull/7/head",)), ("origin", ("refs/tags/feature/topic",)),
+        ("origin", good_config[1] * 2), ("origin", ("refs/heads/7",)),
+        ("origin", ("refs/heads/feature/other",)),
+    ):
+        config(remote, refs)
+        reason = "mismatched PR number" if refs == ("refs/heads/feature/other",) else "cannot bind this merge"
+        run(f"7 {flags}", reason, hint=True)
+    config(*good_config)
+    for changes in ({"headRefOid": "a" * 40}, {"state": "CLOSED"},
+                    {"headRepository": {"nameWithOwner": "fork/repo-b"}}):
+        run(f"7 {flags}", "cannot bind this merge", changes=changes, hint=True)
+    run(flags, "requires an explicit PR number", hint=True)
+    run(f"8 {flags}", "mismatched PR number", hint=True)
+    for base, reason in (("main", "merge strategies into stable"),
+                         ("release", "only into integration")):
+        run(f"7 {flags}", reason, changes={"baseRefName": base})
+    for extra, reason in (("--rebase", "reviewed squash PR"), ("--merge", "reviewed squash PR"),
+                          ("--auto", "automatic merge scheduling"), ("--delete-branch", "branch deletion"),
+                          ("--repo owner/repo-b", "explicit gh repository overrides")):
+        run(f"7 {flags} {extra}", reason)
+    for match in ("", "--match-head-commit " + "a" * 40):
+        run(f"7 --squash {match}", "actual full PR head SHA")
+    for env in ({"GH_REPO": "other/repo"}, {"GH_HOST": "example.invalid"}):
+        run(f"7 {flags}", "cannot bind this merge", env=env, hint=True)
 
 
 def test_branch_policy_full_git_hook_uses_pinned_policy_authoritatively() -> None:
@@ -2568,12 +2791,14 @@ def test_shell_stdin_scripts(policy: Policy) -> None:
         for shape in deny_shapes:
             run_hook("block-runtime.sh", bash(shape.replace("{cmd}", name)), 2, name)
 
-    script_dynamic = (
+    # A body a shell runs is inspected like a `bash -c` string. A dynamic or
+    # otherwise uninspectable command word inside it refuses the whole command,
+    # as it would at top level; these no longer fail open by dropping the line.
+    script_dynamic_refused = (
         "bash <<'EOF'\nrun() { \"$@\"; }\nrun echo hi\nEOF",
         "bash <<'EOF'\n$HOME/bin/tool --help\nEOF",
         "bash <<'EOF'\n\"$HOME/bin/tool\" --help\nEOF",
         "bash <<'EOF'\nROOT=$(git rev-parse --show-toplevel)\n\"$ROOT/scripts/x.sh\" arg\nEOF",
-        "bash <<'EOF'\ncd \"$(dirname \"$0\")\"\n./x.sh\nEOF",
         "bash <<'EOF'\n$CMD arg\nEOF",
         "bash <<'EOF'\nPY=${PYTHON:-python3}\n$PY -c 'print(1)'\nEOF",
         "bash <<'EOF'\nfor t in jq yq; do $t --version; done\nEOF",
@@ -2586,9 +2811,23 @@ def test_shell_stdin_scripts(policy: Policy) -> None:
         "bash <<'EOF'\ncase $x in\n  \"a b\") echo y ;;\n  $p) echo z ;;\n  \"$q\") echo w ;;\nesac\nEOF",
         "bash <<'EOF'\ncase $x in\n  'it''s') echo y ;;\n  a|\"b c\") echo z ;;\nesac\nEOF",
         "bash <<'EOF'\n{a,b}/x.sh\nEOF",
+    )
+    for script in script_dynamic_refused:
+        run_hook("block-runtime.sh", bash(script), 2, "cannot safely resolve")
+
+    # An `env -S` split string inside the body refuses with its own message.
+    run_hook(
+        "block-runtime.sh",
+        bash("bash <<'EOF'\nenv -S 'echo hi'\nEOF"),
+        2,
+        "env --split-string cannot be inspected safely",
+    )
+
+    # Bodies that carry only literal or permitted commands still admit.
+    script_dynamic = (
+        "bash <<'EOF'\ncd \"$(dirname \"$0\")\"\n./x.sh\nEOF",
         "bash <<'EOF'\n[[ -n $x ]] && echo y\n[ -f f ] || echo n\nEOF",
         "bash <<'EOF'\nfunction f { echo hi; }\nf\nEOF",
-        "bash <<'EOF'\nenv -S 'echo hi'\nEOF",
         "bash <<'EOF'\narr=(a b)\necho ${arr[@]}\nEOF",
         "bash <<'EOF'\nx=$(cat <<Y\nhello\nY\n)\necho $x\nEOF",
         'bash <<\'EOF\'\necho "unbalanced ( paren"\necho \'a;b\'\nEOF',
@@ -2596,13 +2835,22 @@ def test_shell_stdin_scripts(policy: Policy) -> None:
     for script in script_dynamic:
         run_hook("block-runtime.sh", bash(script), 0, silent=True)
 
+    # A body a shell runs is inspected like a `bash -c` string. A dynamic or
+    # otherwise uninspectable command word inside it refuses the whole command,
+    # as it would at top level; these no longer fail open by dropping the line.
+    # The tokenizer cannot parse a line whose trailing comment holds an
+    # apostrophe, so it now refuses rather than dropping that line.
+    for script in (
+        "bash <<'EOF'\necho it's fine # trailing\nEOF",
+        "bash <<'EOF'\necho hi # don't\nEOF",
+    ):
+        run_hook("block-runtime.sh", bash(script), 2, "could not parse Bash command safely")
+
     allowed_shell_scripts = (
         "bash <<'EOF'\n# don't touch this; fakecli stays out\nset -euo pipefail\nfor f in a b; do\n echo \"$f\"\ndone\nEOF",
         "bash <<'EOF'\nif [ -f x ]; then\n echo yes\nelse\n echo no\nfi\nEOF",
         "bash <<'EOF'\ncase $1 in\n a) echo a ;;\n *) echo b ;;\nesac\nEOF",
         "bash <<'EOF'\nf() {\n echo hi\n}\nf\nEOF",
-        "bash <<'EOF'\necho it's fine # trailing\nEOF",
-        "bash <<'EOF'\necho hi # don't\nEOF",
         "bash <<'EOF'\ncat <<X\nfakecli in nested data\nX\nEOF",
         "bash <<'EOF'\nmsg=\"one\ntwo\"\necho \"$msg\"\nEOF",
         "bash <<EOF\necho \\$HOME \\$(date)\nEOF",
@@ -2651,25 +2899,33 @@ def test_shell_stdin_scripts(policy: Policy) -> None:
         "bash <<'EOF'\nfor t in fakecli git; do echo $t; done\nEOF",
         "bash <<'EOF'\necho fakecli\nprintf '%s\\n' fakecli\nEOF",
         "bash <<'EOF'\nmsg=\"run\\nfakecli later\"\necho \"$msg\"\nEOF",
-        "bash <<'EOF'\nmsg='run\\nfakecli later'\n$CMD\necho \"$msg\"\nEOF",
         "bash <<'EOF'\n: <<'NOTE'\nfakecli notes\nNOTE\necho hi\nEOF",
         "bash <<'EOF'\ngrep -q fakecli f && echo y\nEOF",
         "bash <<'EOF'\nexport TOOL=fakecli\necho $TOOL\nEOF",
         "bash <<'EOF'\nTOOL=fakecli\necho $TOOL\nEOF",
         "bash <<'EOF'\necho a |\n  tr a b\nEOF",
-        # Original v3 script-positive[11] and [12]: actual newlines in strings.
+        # Original v3 script-positive[11]: actual newline in a string.
         "bash <<'EOF'\nmsg=\"run\nfakecli later\"\necho \"$msg\"\nEOF",
-        "bash <<'EOF'\nmsg='run\nfakecli later'\n$CMD\necho \"$msg\"\nEOF",
     )
     for name in blocked:
         for script in script_positive:
             run_hook("block-runtime.sh", bash(script.replace("fakecli", name)), 0, silent=True)
 
+    # A `$CMD` command word inside the body is uninspectable: the whole body
+    # refuses, as a `bash -c` string would, instead of dropping that line.
+    for script in (
+        "bash <<'EOF'\nmsg='run\\nfakecli later'\n$CMD\necho \"$msg\"\nEOF",
+        "bash <<'EOF'\nmsg='run\nfakecli later'\n$CMD\necho \"$msg\"\nEOF",
+    ):
+        run_hook(
+            "block-runtime.sh", bash(script.replace("fakecli", "kubectl")), 2,
+            "cannot safely resolve dynamic executable `$CMD`",
+        )
+
     for script in (
         "bash <<'EOF'\nset -euo pipefail\nfor f in a b; do\n echo \"$f\"\ndone\nEOF",
         "bash <<'EOF'\nif [ -f x ]; then\n echo yes\nelse\n echo no\nfi\nEOF",
         "bash <<'EOF'\ncase $1 in\n a) echo a ;;\n *) echo b ;;\nesac\nEOF",
-        "bash <<'EOF'\necho it's fine # trailing\nEOF",
         "bash <<'EOF'\ncat <<X\nfakecli in nested data\nX\necho hi\nEOF",
         "bash <<'EOF'\nmsg=\"one\ntwo\"\necho \"$msg\"\nEOF",
         "bash s.sh <<EOF\nfakecli as data\nEOF",
@@ -3094,6 +3350,19 @@ def test_runtime_cli_path(policy: Policy) -> None:
             'printf "%s" "$("$MULTICA_CLI_PATH" issue get x)"',
         ):
             run_hook(hook, bash(command), 0, env=trusted)
+        # Prose inside a quoted `cat` data heredoc is data: a sentence-final
+        # period after `)` is not a `source` command, so it must not taint the
+        # runtime path.
+        run_hook(
+            hook,
+            bash("cat > ./measurement.md <<'EOF'\n"
+                 "Measurement and close-out (owner: Agent Design Lead). "
+                 "All checks use a harmless scratch file.\n"
+                 "EOF\n"
+                 '"$MULTICA_CLI_PATH" issue get x'),
+            0,
+            env=trusted,
+        )
         for command in (
             '"$OTHER_VAR" --version',
             '"${OTHER_VAR}" --version',
@@ -3137,6 +3406,12 @@ def test_runtime_cli_path(policy: Policy) -> None:
             'v=MULTICA_CLI_PATH; eval "$v=/bin/sh"',
         ):
             run_hook(hook, bash(f'{mutation}; "$MULTICA_CLI_PATH" issue get x'), 2, refusal, env=trusted)
+        # A `.`/`source` in command position after `;` or `&&` still taints.
+        for command in (
+            'echo a; . ./f',
+            'x && source ./f',
+        ):
+            run_hook(hook, bash(f'{command}; "$MULTICA_CLI_PATH" issue get x'), 2, refusal, env=trusted)
         for command in (
             'MULTICA_CLI_PATH=/bin/sh "$MULTICA_CLI_PATH" x',
             'env MULTICA_CLI_PATH=/bin/sh "$MULTICA_CLI_PATH" x',
@@ -3157,9 +3432,10 @@ def test_runtime_cli_path(policy: Policy) -> None:
             'bash <<\'EOF\'\nexp\\\nort MULTICA_CLI_PATH=/bin/sh\n"$MULTICA_CLI_PATH" x\nEOF',
         ):
             run_hook(hook, bash(command), 2, refusal, env=trusted)
-        # The computed-name pre-scan masks only a proven `cat > FILE <<'DELIM'`
-        # data body. The literal scans still read the original text, so a
-        # dot/source line and every ambiguous shape stay refused.
+        # A proven `cat > FILE <<'DELIM'` data body (with an optional literal
+        # `cd` prefix) is masked before the lone `.`/`source` scan, so a line
+        # that starts with `.` or `source` in that body is inert data. An
+        # ambiguous shape such as `true; cat …` keeps the full-original scan.
         run_hook(
             hook,
             bash("cat > ./measurement.md <<'EOF'\nread $x\nEOF\n"
@@ -3179,8 +3455,25 @@ def test_runtime_cli_path(policy: Policy) -> None:
             hook,
             bash("cat > ./measurement.md <<'EOF'\n. ./source-is-data\nEOF\n"
                  '"$MULTICA_CLI_PATH" issue get x'),
-            2,
-            refusal,
+            0,
+            env=trusted,
+        )
+        run_hook(
+            hook,
+            bash("cd ./scratch; cat > ./note.md <<'EOF'\n"
+                 ". /tmp/not-a-command (parenthetical). Data only.\n"
+                 "EOF\n"
+                 '"$MULTICA_CLI_PATH" issue get X --output json'),
+            0,
+            env=trusted,
+        )
+        run_hook(
+            hook,
+            bash('cd "./scratch"; cat > ./note.md <<"EOF"\n'
+                 "source /tmp/not-a-command (data). Still data.\n"
+                 "EOF\n"
+                 '"$MULTICA_CLI_PATH" issue get X'),
+            0,
             env=trusted,
         )
         # An unset value is genuinely absent, not replaced by the runner's own.
@@ -3292,6 +3585,285 @@ def test_shell_command_runtime_parser() -> None:
     shell_command.walk('gh pr merge 12 --subject ">" --body-file /tmp/b 2>&1 | tail -5', capture)
     assert parsed == [["pr", "merge", "12"]], parsed
     TESTS += 1
+
+
+def test_redirect_in_command_position() -> None:
+    """A redirection where a command word belongs is a redirection.
+
+    A redirect-only clause, including `exec` followed only by redirections,
+    resolves to no executable; a command after a redirect still resolves.
+    Quoted text keeps its literal meaning and process substitutions are walked.
+    """
+    global TESTS
+    sys.path.insert(0, str(LIB))
+    import shell_command
+
+    def visits(command: str) -> list[str]:
+        seen: list[str] = []
+        shell_command.walk(command, lambda executable, arguments: seen.append(executable))
+        return seen
+
+    for command, expected in (
+        ('{ flock -n 9; } 9>>"$HOME/x.lock"', ["flock"]),
+        ("{ flock -n 9; } 9>>x.lock", ["flock"]),
+        ('for n in 1; do flock -n 9; done 9>>"$HOME/x.lock"', ["for", "flock"]),
+        ('if flock -n 9; then ./gradlew help; fi 9>>"$HOME/x.lock"', ["flock", "gradlew"]),
+        ('case a in a) true;; esac 9>>"$HOME/x.lock"', ["case", "true"]),
+        ('exec 9>>"$HOME/x.lock"', []),
+        ('exec {fd}<>"$HOME/.pa-gradle-slot-$n.lock"', []),
+        ("exec >f 2>&1", []),
+        ("done 2>&1 | tee x", ["tee"]),
+        ("{ kubectl delete ns x; } 9>>f", ["kubectl"]),
+        ("done >f; kubectl get ns", ["kubectl"]),
+        ("exec kubectl get ns", ["kubectl"]),
+        ("exec 9>>f kubectl get ns", ["kubectl"]),
+        ("FOO=1 >f kubectl delete ns x", ["kubectl"]),
+        ("env >f kubectl get ns", ["kubectl"]),
+        ("! >f kubectl get ns", ["kubectl"]),
+        ("time 2>&1 kubectl get ns", ["kubectl"]),
+        ("if true; then >f kubectl delete ns x; fi", ["true", "kubectl"]),
+        ("'>f' kubectl", [">f"]),
+        ("exec 9> >(kubectl delete ns x)", ["kubectl"]),
+    ):
+        assert visits(command) == expected, (command, visits(command), expected)
+        TESTS += 1
+
+    # The forms that must keep their refusal: dynamic and brace-expanded names.
+    for command in ('"$@"', "$cmd x", "{kubectl,delete} ns x"):
+        try:
+            visits(command)
+        except shell_command.Denial:
+            pass
+        else:
+            raise AssertionError(f"a dynamic or brace-expanded executable was admitted: {command!r}")
+        TESTS += 1
+
+
+def test_runtime_cli_alias(policy: Policy) -> None:
+    """The quoted runtime path may be aliased and used in a later clause only."""
+    refusal = "cannot safely resolve dynamic executable"
+    blocked = sorted(policy.blocked_commands)
+    assert blocked, "the policy blocks no executable, so this test cannot pin a denial"
+    with tempfile.TemporaryDirectory(prefix=".agent-cli-alias-") as directory:
+        root = Path(directory)
+        cli = root / "multica"
+        cli.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        cli.chmod(0o755)
+        trusted = {"MULTICA_CLI_PATH": str(cli)}
+        hook = "block-runtime.sh"
+        for command in (
+            'M="$MULTICA_CLI_PATH"; "$M" issue get x',
+            'M="${MULTICA_CLI_PATH}"; "$M" issue get x',
+            'A="$MULTICA_CLI_PATH"; B="$A"; "$B" issue get x',
+            'x=1 M="$MULTICA_CLI_PATH"; "$M" issue get x',
+            '{ M="$MULTICA_CLI_PATH"; }; "$M" issue get x',
+            'if true; then M="$MULTICA_CLI_PATH"; fi; "$M" issue get x',
+            'M="$MULTICA_CLI_PATH"\n"$M" issue get x',
+            'f() { M="$MULTICA_CLI_PATH"; }; f; "$M" issue get x',
+        ):
+            run_hook(hook, bash(command), 0, env=trusted)
+        for command in (
+            # The alias in the same clause's prefix is not an earlier clause's.
+            'M="$MULTICA_CLI_PATH" "$M" issue get x',
+            # The unquoted assignment keeps its existing refusal.
+            'm=$MULTICA_CLI_PATH; "$m" --version',
+            # Only the exact raw double-quoted spelling aliases the path.
+            "M='$MULTICA_CLI_PATH'; \"$M\" x",
+            'M=\\$MULTICA_CLI_PATH; "$M" x',
+            "M='${MULTICA_CLI_PATH}'; \"$M\" x",
+            'M="\\$MULTICA_CLI_PATH"; "$M" x',
+            'M="$"MULTICA_CLI_PATH; "$M" x',
+            'M="$"{MULTICA_CLI_PATH}; "$M" x',
+            'M="$""MULTICA_CLI_PATH"; "$M" x',
+            'M=$"MULTICA_CLI_PATH"; "$M" x',
+            'M="$MULTICA_CLI_PATH"\'\'; "$M" x',
+            # The assignment text is inside another word's quotes, or after an
+            # escaped space: it is not an assignment the shell runs.
+            'echo " M="$MULTICA_CLI_PATH" "; M=\'$MULTICA_CLI_PATH\'; "$M" x',
+            'echo \'x M="$MULTICA_CLI_PATH" y\'; M=\'$MULTICA_CLI_PATH\'; "$M" x',
+            'echo \\ M="$MULTICA_CLI_PATH"; M=\'$MULTICA_CLI_PATH\'; "$M" x',
+            # A later write rebinds the name: the marker must not survive it.
+            'M="$MULTICA_CLI_PATH"; for M in kubectl; do "$M" get ns; done',
+            'M="$MULTICA_CLI_PATH"; read M <<< kubectl; "$M" get ns',
+            'M="$MULTICA_CLI_PATH"; printf -v M kubectl; "$M" get ns',
+            'M="$MULTICA_CLI_PATH"; mapfile -t M <<< kubectl; "$M" get ns',
+            'M="$MULTICA_CLI_PATH"; getopts k M; "$M" get ns',
+            'M="$MULTICA_CLI_PATH"; M+=x; "$M" get ns',
+            'M="$MULTICA_CLI_PATH"; unset M; "$M" get ns',
+            # A subshell, pipeline stage or background job never reaches the
+            # shell that runs the later reference.
+            '( M="$MULTICA_CLI_PATH" ); "$M" x',
+            'M="$MULTICA_CLI_PATH" | true; "$M" x',
+            'M="$MULTICA_CLI_PATH" & "$M" x',
+            # A tainted runtime variable, anywhere in the command.
+            'M="$MULTICA_CLI_PATH"; MULTICA_CLI_PATH=/bin/sh; "$M" x',
+            'M="$MULTICA_CLI_PATH"; source ./f; "$M" x',
+            'M="$MULTICA_CLI_PATH"; . ./f; "$M" x',
+            # An alias of an alias that ends at anything but the runtime path.
+            'A="$MULTICA_CLI_PATH"; B="$A-suffix"; "$B" x',
+            'A="$MULTICA_CLI_PATH"; B="$OTHER"; "$B" x',
+        ):
+            run_hook(hook, bash(command), 2, refusal, env={**trusted, "OTHER_VAR": str(cli)})
+        # A reassigned variable is a plain executable, so a blocked one is denied.
+        stub_dir = root / "stub"
+        stub_dir.mkdir()
+        stub = stub_dir / blocked[0]
+        stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        stub.chmod(0o755)
+        shadowed = os.pathsep.join([str(stub_dir), os.environ.get("PATH", "")])
+        for command in (
+            f'M="$MULTICA_CLI_PATH"; M={blocked[0]}; "$M" get pods',
+            f'A="$MULTICA_CLI_PATH"; B="$A"; B={blocked[0]}; "$B" get pods',
+        ):
+            run_hook(hook, bash(command), 2, "[block-runtime]", env={**trusted, "PATH": shadowed})
+        # The alias resolves only the verified, executable file named `multica`.
+        noexec = root / "noexec" / "multica"
+        noexec.parent.mkdir()
+        noexec.write_text("fixture", encoding="utf-8")
+        noexec.chmod(0o644)
+        other = root / "other"
+        other.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        other.chmod(0o755)
+        directory_cli = root / "directory" / "multica"
+        directory_cli.mkdir(parents=True)
+        for value in ("", str(root / "missing"), str(directory_cli), str(noexec), str(other)):
+            run_hook(hook, bash('M="$MULTICA_CLI_PATH"; "$M" x'), 2, refusal,
+                     env={"MULTICA_CLI_PATH": value})
+
+
+def test_variable_command_word_writes() -> None:
+    """A variable used as a command word resolves only from modelled writes."""
+    refusal = "cannot safely resolve dynamic executable"
+    hook = "block-runtime.sh"
+    for command in (
+        'M=/bin/true; for M in kubectl; do "$M" get ns; done',
+        'M=/bin/true; select M in kubectl; do "$M" get ns; done',
+        'M=/bin/true; read M <<< kubectl; "$M" get ns',
+        'M=/bin/true; read M <<< kubectl; command "$M" get ns',
+        'M=/bin/true; printf -v M kubectl; "$M" get ns',
+        'M=/bin/true; mapfile -t M <<< kubectl; "$M" get ns',
+        'M=/bin/true; getopts k M; "$M" get ns',
+        'M=/bin/true; let M=kubectl; "$M" get ns',
+        'M=/bin/true; (( M = 1 )); "$M" get ns',
+        'M=/bin/true; wait -p M; "$M" get ns',
+        'M=/bin/true; coproc M { true; }; "$M" get ns',
+        'M=/bin/true; unset M; : "${M:=kubectl}"; "$M" get ns',
+        'M=/bin/true; : ${M:=x}; unset M; : ${M:=kubectl}; "$M" get ns',
+        'declare -n M=K; K=kubectl; "$M" get ns',
+        'declare -rn M=K; K=kubectl; "$M" get ns',
+        'declare -gn M=K; K=kubectl; "$M" get ns',
+        'typeset -ng M=K; K=kubectl; "$M" get ns',
+        'v=M; declare "$v=kubectl"; "$M" get ns',
+        'v=M; printf -v "$v" kubectl; "$M" get ns',
+        'v=M; read "$v" <<< kubectl; "$M" get ns',
+        "M=/bin/true; eval 'M=kubectl'; \"$M\" get ns",
+        'M=/bin/true; source ./f; "$M" get ns',
+        'M="$MULTICA_CLI_PATH"; printf -vM kubectl; "$M" get ns',
+        # A non-plain write is not modelled, so the name is unresolvable.
+        'M="$MULTICA_CLI_PATH"; declare M=/bin/sh; "$M" x',
+        'M="$MULTICA_CLI_PATH"; eval M=/bin/sh; "$M" x',
+        # The rewrite is carried in the variable state, so a wrapper that walks
+        # a nested command string inherits it.
+        'M=/bin/true; read M <<< kubectl; xargs "$M"',
+        'M=/bin/true; read M <<< kubectl; find . -exec "$M" get ns \\;',
+        'M=/bin/true; read M <<< kubectl; bash -c "\\"$M\\" get ns"',
+        'M=/bin/true; read M <<< kubectl; sh -c "$M get ns"',
+        'M=/bin/true; read M <<< kubectl; script -c "$M"',
+        'M=/bin/true; : "${M:=kubectl}"; xargs "$M"',
+        'declare -n M=K; K=kubectl; sh -c "$M x"',
+        'M="$MULTICA_CLI_PATH"; read M <<< kubectl; xargs "$M"',
+        # A name reached only through another variable, an arithmetic write and
+        # a write inside a compound body are carried too.
+        "M=/bin/true; N='$'M; read M <<< kubectl; bash -c \"$N x\"",
+        'M=/bin/true; (( M = 1 )); xargs "$M" x',
+        'M=/bin/true; ((M++)); xargs "$M" x',
+        'M=/bin/true; { read M <<< kubectl; }; xargs "$M"',
+    ):
+        run_hook(hook, bash(command), 2, refusal)
+    for command in (
+        'M=/bin/true; "$M" x',
+        'M=/bin/true; x=1 "$M" x',
+        'M=/bin/true; xargs "$M"',
+        # A plain assignment after the rewrite is what Bash runs.
+        'M=/bin/true; read M <<< kubectl; M=/bin/true; xargs "$M"',
+    ):
+        run_hook(hook, bash(command), 0)
+    # A sourced file can rebind any name; the refusal names the route back.
+    for command in (
+        'M=/bin/true; source ./f; "$M" get ns',
+        'M=/bin/true; . ./f; bash -c "\\"$M\\" x"',
+    ):
+        run_hook(hook, bash(command), 2, "run the sourced setup and the variable command in separate calls")
+
+
+def test_heredoc_body_fails_closed() -> None:
+    """A refusal inside a shell's stdin body refuses the whole command.
+
+    `walk_script` used to catch `Uninspectable` per line and drop the line for
+    any reason, so a denial inside `bash <<E ... E` was lost. A body a shell
+    runs is now inspected like a `bash -c` string: an uninspectable command
+    word anywhere in it refuses the whole command. A body of permitted
+    commands still admits, and a heredoc fed to a non-shell stays data.
+    """
+    global TESTS
+    refusal = "cannot safely resolve dynamic executable"
+    hook = "block-runtime.sh"
+    # The three rows the issue names, in every delimiter spelling.
+    for body in (
+        '"$X" get ns',
+        'read X <<< kubectl; "$X" get ns',
+    ):
+        for opener in ("<<E", "<<'E'", "<<-E"):
+            command = f"bash {opener}\n" + (
+                body if opener != "<<-E" else "\t" + body.replace("\n", "\n\t")
+            ) + "\nE"
+            run_hook(hook, bash(command), 2, refusal)
+            TESTS += 1
+    # A body of permitted commands still admits; a non-shell heredoc is data.
+    for command in (
+        "bash <<E\nls\nE",
+        "bash <<'E'\nset -e\nif true; then\n  echo hi\nfi\nE",
+        "cat <<E\n\"$X\" get ns\nE",
+        "bash <<'E'\ncat <<'DATA'\n\"$X\" get ns\nDATA\nE",
+    ):
+        run_hook(hook, bash(command), 0, silent=True)
+        TESTS += 1
+
+
+def test_dot_argument_is_not_a_source_write() -> None:
+    """A standalone `.` argument is not a source command.
+
+    `variable_nonplain_write_pattern` ended with a `(?:source|\\.)` branch that
+    matched any standalone `.` argument, so a plain `git add .` tainted every
+    variable command word in the command. Sourcing is recognised only as a
+    command head by `variable_command_word_taint`, so the argument form no
+    longer taints; a real `source`/`.` command head still refuses.
+    """
+    global TESTS
+    refusal = "cannot safely resolve dynamic executable"
+    hook = "block-runtime.sh"
+    for command in (
+        'PY=python3; git add .; "$PY" -V',
+        'M=/bin/true; find . -name x -exec "$M" {} +',
+        "git add .; M=/bin/true; \"$M\" x",
+    ):
+        run_hook(hook, bash(command), 0)
+        TESTS += 1
+    for command in (
+        'source ./f; "$M"',
+        '. ./f; "$M"',
+        'git add . ; read M <<< kubectl; "$M" x',
+    ):
+        run_hook(hook, bash(command), 2, refusal)
+        TESTS += 1
+    # A trailing comment holding an apostrophe is unparseable, so it refuses
+    # rather than being dropped; inside a heredoc body it refuses as at top level.
+    for command in (
+        "echo a  # it's",
+        "bash <<E\necho a  # it's\nE",
+    ):
+        run_hook(hook, bash(command), 2, "could not parse Bash command safely")
+        TESTS += 1
 
 
 # --------------------------------------------------------------------------
