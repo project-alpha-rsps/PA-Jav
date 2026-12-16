@@ -1215,7 +1215,8 @@ def resolve_executable(token: str, variables: dict[str, str], blocked_names: Ite
     seen = set()
     cli_match = VARIABLE_REF.fullmatch(token)
     if cli_match and (cli_match.group(1) or cli_match.group(2)) == CLI_PATH_VARIABLE:
-        token, literal = resolve_cli_path(token, variables), True
+        if CLI_PATH_TAINT in variables or CLI_PATH_VARIABLE not in variables:
+            token, literal = resolve_cli_path(token, variables), True
     while True:
         match = VARIABLE_REF.fullmatch(token)
         if not match:
