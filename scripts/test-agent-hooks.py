@@ -3866,6 +3866,54 @@ def test_dot_argument_is_not_a_source_write() -> None:
         TESTS += 1
 
 
+def test_runtime_cli_path_seeded_state() -> None:
+    """A caller-seeded runtime path resolves; a command-assigned one still refuses.
+
+    The runtime's skill-routing closeout gate walks with
+    `variables={"MULTICA_CLI_PATH": "multica"}` and expects the direct form to
+    resolve as the image copy does. A value the command itself assigns or
+    sources is tainted, so it stays refused.
+    """
+    global TESTS
+    sys.path.insert(0, str(LIB))
+    import shell_command
+
+    def visits(command: str, variables: dict[str, str]) -> list[str]:
+        seen: list[str] = []
+        shell_command.walk(
+            command,
+            lambda executable, arguments: seen.append(executable),
+            variables=dict(variables),
+        )
+        return seen
+
+    seeded = {"MULTICA_CLI_PATH": "multica"}
+    for command in (
+        '"$MULTICA_CLI_PATH" issue status x in_review',
+        '"${MULTICA_CLI_PATH}" issue status x in_review',
+    ):
+        result = visits(command, seeded)
+        assert result == ["multica"], (command, result)
+        TESTS += 1
+
+    for command in (
+        'MULTICA_CLI_PATH=/bin/sh; "$MULTICA_CLI_PATH" issue get x',
+        'MULTICA_CLI_PATH+=/bin/sh; "$MULTICA_CLI_PATH" issue get x',
+        'export MULTICA_CLI_PATH=/bin/sh; "$MULTICA_CLI_PATH" issue get x',
+        'source ./f; "$MULTICA_CLI_PATH" issue get x',
+        '. ./f; "$MULTICA_CLI_PATH" issue get x',
+    ):
+        try:
+            visits(command, seeded)
+        except shell_command.Denial:
+            pass
+        else:
+            raise AssertionError(
+                f"a command-assigned or sourced CLI path was admitted: {command!r}"
+            )
+        TESTS += 1
+
+
 # --------------------------------------------------------------------------
 # Repository-specific cases — add yours below and register them in main()
 # --------------------------------------------------------------------------
