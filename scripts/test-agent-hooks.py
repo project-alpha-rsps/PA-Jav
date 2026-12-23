@@ -3914,6 +3914,316 @@ def test_runtime_cli_path_seeded_state() -> None:
         TESTS += 1
 
 
+def test_command_name_rebinding() -> None:
+    """A command that rebinds executable lookup is refused; plain forms keep verdicts."""
+    global TESTS
+    sys.path.insert(0, str(LIB))
+    import shell_command
+
+    def visits(command: str) -> list[str]:
+        seen: list[str] = []
+        shell_command.walk(command, lambda executable, arguments: seen.append(executable))
+        return seen
+
+    for command in (
+        'hash -p /mock/blocked inert-deny-marker; inert-deny-marker get ns',
+        'hash /mock/blocked inert-deny-marker',
+        'hash -p /mock/blocked inert-name',
+        'O=-p; hash "$O" /mock/blocked inert-name',
+        'shopt -s expand_aliases\nalias inert-name=inert-deny-marker\ninert-name get ns',
+        "alias 'inert-name=inert-deny-marker'",
+        'A=inert-name=inert-deny-marker; alias "$A"',
+        'PATH=/mock/evil:$PATH; inert-deny-marker get ns',
+        'PATH=/mock/evil inert-deny-marker',
+        'PATH+=/mock/evil; inert-deny-marker get ns',
+        'export PATH=/mock/evil; inert-deny-marker',
+        'read PATH <<< /mock/evil; inert-deny-marker get ns',
+        '(( PATH = 1 )); inert-deny-marker get ns',
+    ):
+        try:
+            visits(command)
+        except shell_command.Denial as denial:
+            assert "Allowed next step: " in denial.message, denial.message
+        else:
+            raise AssertionError(f"command-name rebinding was admitted: {command!r}")
+        TESTS += 1
+
+    for command, expected in (
+        ("hash", ["hash"]),
+        ("hash -r", ["hash"]),
+        ("hash inert-name", ["hash"]),
+        ("alias", ["alias"]),
+        ("alias inert-name", ["alias"]),
+        ("grep PATH= file", ["grep"]),
+        ("echo PATH=/mock/evil", ["echo"]),
+    ):
+        result = visits(command)
+        assert result == expected, (command, result, expected)
+        TESTS += 1
+
+
+def test_unwrapped_command_wrappers() -> None:
+    """flock, watch, strace and parallel reach the inner command for the deny predicate."""
+    global TESTS
+    sys.path.insert(0, str(LIB))
+    import shell_command
+
+    def deny_marker(executable: str, arguments: list[str]) -> None:
+        if executable == "inert-deny-marker":
+            raise shell_command.Denial("synthetic deny-list marker reached")
+
+    for command in (
+        "flock f inert-deny-marker get ns",
+        "flock -n 9 inert-deny-marker get ns",
+        "watch inert-deny-marker get ns",
+        "watch -n 2 inert-deny-marker get ns",
+        "strace inert-deny-marker get ns",
+        "strace -f -e trace=file inert-deny-marker get ns",
+        "parallel inert-deny-marker ::: a",
+        "parallel -j 2 inert-deny-marker ::: a",
+        "F=flock; $F f inert-deny-marker get ns",
+        "F=watch; $F -n 2 inert-deny-marker get ns",
+        "F=strace; $F -f -e trace=file inert-deny-marker get ns",
+        "F=parallel; $F -j 2 inert-deny-marker ::: a",
+        "watch 'inert-deny-marker get ns'",
+        "parallel 'inert-deny-marker get ns' ::: a",
+        "flock f -c 'inert-deny-marker get ns'",
+    ):
+        try:
+            shell_command.walk(command, deny_marker)
+        except shell_command.Denial as denial:
+            assert "synthetic deny-list marker reached" in denial.message, denial.message
+        else:
+            raise AssertionError(f"wrapper did not visit the inner mock command: {command!r}")
+        TESTS += 1
+
+    seen: list[str] = []
+    shell_command.walk("{ flock -n 9; } 9>>x.lock", lambda executable, arguments: seen.append(executable))
+    assert seen == ["flock"], seen
+    TESTS += 1
+
+
+def test_dequoted_write_and_loop_taint() -> None:
+    """Quoted/escaped write spellings, variable builtins, trap and loop back-edges refuse."""
+    global TESTS
+    sys.path.insert(0, str(LIB))
+    import shell_command
+
+    def record(executable: str, arguments: list[str]) -> None:
+        return None
+
+    for command in (
+        'M=/bin/true; read "M" <<< inert-deny-marker; "$M" x',
+        "M=/bin/true; read 'M' <<< inert-deny-marker; \"$M\" x",
+        "M=/bin/true; read \\M <<< inert-deny-marker; \"$M\" x",
+        "M=/bin/true; r\\ead M <<< inert-deny-marker; \"$M\" x",
+        "M=/bin/true; printf -v 'M' inert-deny-marker; \"$M\" x",
+        'M=/bin/true; read -raM <<< inert-deny-marker; "$M" get ns',
+        'M=/bin/true; R=read; $R M <<< inert-deny-marker; "$M" get ns',
+        "trap 'M=inert-deny-marker' DEBUG; \"$M\" get ns",
+        'M=/bin/true; for i in 1 2; do xargs "$M"; read M <<< inert-deny-marker; done',
+        'M=/bin/true; while true; do xargs "$M"; read M <<< inert-deny-marker; done',
+        'M=/bin/true; until false; do xargs "$M"; read M <<< inert-deny-marker; done',
+        'M=/bin/true; select i in a; do xargs "$M"; read M <<< inert-deny-marker; done',
+        'M=/bin/true; for i in 1 2; do xargs "$M"; M=inert-deny-marker; done',
+    ):
+        try:
+            shell_command.walk(command, record)
+        except shell_command.Denial as denial:
+            assert "Allowed next step: " in denial.message, denial.message
+        else:
+            raise AssertionError(f"a rebound command word was admitted: {command!r}")
+        TESTS += 1
+
+    for command in (
+        'M=/bin/true; "$M" x',
+        'M=/bin/true; for i in 1 2; do xargs "$M"; M=/bin/true; done',
+    ):
+        shell_command.walk(command, record)
+        TESTS += 1
+
+
+def test_wrapper_outer_and_inner_policy_checks() -> None:
+    """Both the wrapper and the wrapped command reach the policy visitor."""
+    global TESTS
+    sys.path.insert(0, str(LIB))
+    import shell_command
+
+    wrappers = (
+        ("flock", "flock f inert-inner-marker get ns", "W=flock; $W f inert-inner-marker get ns"),
+        ("watch", "watch inert-inner-marker get ns", "W=watch; $W inert-inner-marker get ns"),
+        ("strace", "strace inert-inner-marker get ns", "W=strace; $W inert-inner-marker get ns"),
+        ("parallel", "parallel inert-inner-marker ::: a", "W=parallel; $W inert-inner-marker ::: a"),
+    )
+    for wrapper, literal, variable in wrappers:
+        for command in (literal, variable):
+            seen: list[str] = []
+
+            def deny_outer(executable: str, arguments: list[str], *, seen=seen, wrapper=wrapper) -> None:
+                seen.append(executable)
+                if executable == wrapper:
+                    raise shell_command.Denial("synthetic outer deny reached")
+
+            try:
+                shell_command.walk(command, deny_outer)
+            except shell_command.Denial as denial:
+                assert "synthetic outer deny reached" in denial.message, denial.message
+            else:
+                raise AssertionError(f"outer wrapper policy was not consulted: {command!r}")
+            assert seen == [wrapper], (command, seen)
+
+            seen = []
+
+            def deny_inner(executable: str, arguments: list[str], *, seen=seen) -> None:
+                seen.append(executable)
+                if executable == "inert-inner-marker":
+                    raise shell_command.Denial("synthetic inner deny reached")
+
+            try:
+                shell_command.walk(command, deny_inner)
+            except shell_command.Denial as denial:
+                assert "synthetic inner deny reached" in denial.message, denial.message
+            else:
+                raise AssertionError(f"inner command policy was not consulted: {command!r}")
+            assert seen == [wrapper, "inert-inner-marker"], (command, seen)
+
+            seen = []
+            shell_command.walk(command, lambda executable, arguments, seen=seen: seen.append(executable))
+            assert seen == [wrapper, "inert-inner-marker"], (command, seen)
+            TESTS += 1
+
+
+def test_path_read_only_inspection_and_writes() -> None:
+    """PATH queries stay allowed while every supported PATH write still refuses."""
+    global TESTS
+    sys.path.insert(0, str(LIB))
+    import shell_command
+
+    def record(executable: str, arguments: list[str]) -> None:
+        return None
+
+    for command in (
+        "declare -p PATH",
+        "typeset -p PATH",
+        "local -p PATH",
+        "export -p",
+        "readonly -p",
+        'echo "$PATH"',
+        "printf '%s' \"$PATH\"",
+        "printenv PATH",
+        "grep PATH= file",
+    ):
+        shell_command.walk(command, record)
+        TESTS += 1
+
+    for command in (
+        "PATH=/mock/evil; inert-inner-marker get ns",
+        "PATH=/mock/evil inert-inner-marker",
+        "PATH+=/mock/evil; inert-inner-marker",
+        "PATH[0]=/mock/evil; inert-inner-marker",
+        "export PATH=/mock/evil; inert-inner-marker",
+        "export PATH; inert-inner-marker",
+        "export -p PATH; inert-inner-marker get ns",
+        "export -p -- PATH; inert-inner-marker get ns",
+        "export -px PATH; inert-inner-marker get ns",
+        "export -p PATH=/mock/evil; inert-inner-marker get ns",
+        "export -p PATH+=/mock/evil; inert-inner-marker get ns",
+        "export -p -- PATH=/mock/evil; inert-inner-marker get ns",
+        "export -px PATH=/mock/evil; inert-inner-marker get ns",
+        "readonly -p PATH; inert-inner-marker get ns",
+        "readonly -p -- PATH; inert-inner-marker get ns",
+        "readonly -p PATH=/mock/evil; inert-inner-marker get ns",
+        "readonly -p PATH[0]=/mock/evil; inert-inner-marker get ns",
+        "readonly -p -- PATH=/mock/evil; inert-inner-marker get ns",
+        "readonly -xp PATH=/mock/evil; inert-inner-marker get ns",
+        "declare PATH=/mock/evil; inert-inner-marker",
+        "declare -x PATH=/mock/evil; inert-inner-marker",
+        "typeset PATH=/mock/evil; inert-inner-marker",
+        "readonly PATH=/mock/evil; inert-inner-marker",
+        "read PATH <<< /mock/evil; inert-inner-marker",
+        "printf -v PATH /mock/evil; inert-inner-marker",
+        "for PATH in a; do inert-inner-marker; done",
+        "unset PATH; inert-inner-marker",
+        "(( PATH = 1 )); inert-inner-marker",
+    ):
+        try:
+            shell_command.walk(command, record)
+        except shell_command.Denial as denial:
+            assert "reassigns `PATH`" in denial.message, denial.message
+        else:
+            raise AssertionError(f"PATH write was admitted: {command!r}")
+        TESTS += 1
+
+
+def test_declaration_classifier_options_and_operands() -> None:
+    """Declaration options distinguish inspection, attribute mutation and assignment."""
+    global TESTS
+    sys.path.insert(0, str(LIB))
+    import shell_command
+
+    def written_names(command: str) -> set[str]:
+        clauses, _ = shell_command.split_clauses_with_context(shell_command.tokenize(command))
+        names: set[str] = set()
+        for clause in clauses:
+            clause_written, _ = shell_command._dequoted_writes(clause, {})
+            names |= clause_written
+        return names
+
+    # Genuine inspection: no operand mutation, no attribute or value change.
+    for command in (
+        "declare -p inert_name",
+        "typeset -p inert_name",
+        "local -p inert_name",
+        "export -p",
+        "readonly -p",
+        "declare -p",
+        "typeset -p",
+        "local -p",
+    ):
+        result = written_names(command)
+        assert result == set(), (command, result)
+        TESTS += 1
+
+    # Attribute-only mutations: a bare-name operand under export/readonly -p
+    # still sets -x or -r without assigning a new value.
+    for command, expected in (
+        ("export -p inert_name", {"inert_name"}),
+        ("readonly -p inert_name", {"inert_name"}),
+        ("export -p -- inert_name", {"inert_name"}),
+        ("readonly -p -- inert_name", {"inert_name"}),
+        ("export -px inert_name", {"inert_name"}),
+        ("export inert_name", {"inert_name"}),
+        ("readonly inert_name", {"inert_name"}),
+        ("export -p inert_read inert_other", {"inert_read", "inert_other"}),
+        ("readonly -p inert_read inert_other", {"inert_read", "inert_other"}),
+    ):
+        result = written_names(command)
+        assert result == expected, (command, result, expected)
+        TESTS += 1
+
+    # Value assignments, including combined with attribute mutation.
+    for command, expected in (
+        ("export -p inert_name=inert_value", {"inert_name"}),
+        ("readonly -p inert_name=inert_value", {"inert_name"}),
+        ("export -p inert_name+=inert_value", {"inert_name"}),
+        ("readonly -p inert_name[0]=inert_value", {"inert_name"}),
+        ("export -px inert_name=inert_value", {"inert_name"}),
+        ("readonly -xp inert_name=inert_value", {"inert_name"}),
+        ("export -p -- inert_name=inert_value", {"inert_name"}),
+        ("readonly -p -- inert_name=inert_value", {"inert_name"}),
+        ("export -p inert_read inert_write=inert_value", {"inert_read", "inert_write"}),
+        ("readonly -p inert_read inert_write=inert_value", {"inert_read", "inert_write"}),
+        ("declare inert_name=inert_value", {"inert_name"}),
+        ("typeset inert_name=inert_value", {"inert_name"}),
+        ("local inert_name=inert_value", {"inert_name"}),
+        ("export inert_name=inert_value", {"inert_name"}),
+        ("readonly inert_name=inert_value", {"inert_name"}),
+    ):
+        result = written_names(command)
+        assert result == expected, (command, result, expected)
+        TESTS += 1
+
+
 # --------------------------------------------------------------------------
 # Repository-specific cases — add yours below and register them in main()
 # --------------------------------------------------------------------------
