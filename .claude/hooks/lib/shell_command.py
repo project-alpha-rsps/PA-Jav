@@ -63,6 +63,26 @@ SIMPLE_WRAPPERS = {
     "until",
     "while",
 }
+FLOCK_VALUE_OPTIONS = frozenset({"-w", "--timeout", "--wait", "-E", "--conflict-exit-code"})
+WATCH_VALUE_OPTIONS = frozenset({"-n", "--interval", "-q", "--equexit"})
+STRACE_VALUE_OPTIONS = frozenset(
+    {
+        "-a", "--columns", "-b", "--decode-fds", "-e", "--trace",
+        "-E", "--env", "-I", "--interruptible", "-o", "--output",
+        "-p", "--attach", "-P", "--trace-path", "-s", "--string-limit",
+        "-S", "--sortby", "-u", "--user", "-X", "--const-argv",
+    }
+)
+PARALLEL_VALUE_OPTIONS = frozenset(
+    {
+        "-a", "--arg-file", "-I", "--replace", "--replace-str",
+        "-j", "--jobs", "-n", "--max-args", "-N", "--max-args",
+        "-S", "--sshlogin", "--sshloginfile", "--joblog",
+        "--results", "--tmpdir", "--colsep", "--timeout", "--load",
+        "--delay", "--retries", "--halt", "--memfree", "--tagstring",
+        "--header", "--workdir", "--wd",
+    }
+)
 
 
 # Only the runtime-provided CLI may be read from the environment. A write or
@@ -880,7 +900,7 @@ def command_index(tokens: list[str], variables: dict[str, str] | None = None) ->
             i = redirect_end
             continue
         name = token.rsplit("/", 1)[-1]
-        if ENV_ASSIGN.match(token):
+        if ENV_ASSIGN.match(token) or _assignment_name(str(token)) is not None:
             i += 1
             continue
         if name == "env":
@@ -1051,6 +1071,351 @@ VARIABLE_REF_NAME = re.compile(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)")
 VARIABLE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 ARITHMETIC_WRITE_OP = re.compile(r"\+\+|--|[-+*/%]?=")
 ARITHMETIC_STEP = re.compile(r"(?:\+\+|--)?([A-Za-z_][A-Za-z0-9_]*)(?:\+\+|--)")
+WRITE_BUILTINS = frozenset(
+    {
+        "coproc",
+        "declare",
+        "export",
+        "for",
+        "getopts",
+        "let",
+        "local",
+        "mapfile",
+        "printf",
+        "read",
+        "readarray",
+        "readonly",
+        "select",
+        "trap",
+        "typeset",
+        "unset",
+        "wait",
+    }
+)
+READ_OPTION_VALUES = frozenset("adinNptu")
+MAPFILE_OPTION_VALUES = frozenset("dnOsucC")
+
+
+def resolve_variable_word(token: str, variables: dict[str, str]) -> str | None:
+    """Resolve a token's modelled variable references without raising."""
+    def resolve_name(name: str, seen: set[str]) -> str | None:
+        if name not in variables or name in seen:
+            return None
+        value = variables[name]
+        if value == VARIABLE_REWRITTEN or value.startswith("\x00"):
+            return None
+        match = VARIABLE_REF.fullmatch(value)
+        if match:
+            return resolve_name(match.group(1) or match.group(2), seen | {name})
+        return value
+
+    if "$" not in str(token):
+        return str(token)
+    match = VARIABLE_REF.fullmatch(str(token))
+    if match:
+        return resolve_name(match.group(1) or match.group(2), set())
+    unresolved = False
+
+    def replace(found: re.Match[str]) -> str:
+        nonlocal unresolved
+        value = resolve_name(found.group(1) or found.group(2), set())
+        if value is None:
+            unresolved = True
+            return ""
+        return value
+
+    resolved = re.sub(
+        r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)",
+        replace,
+        str(token),
+    )
+    return None if unresolved else resolved
+
+
+def _assignment_name(word: str) -> str | None:
+    match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)(?:\[[^\]]*\])?\+?=", word)
+    if match:
+        return match.group(1)
+    return None
+
+
+def _dequoted_writes(
+    clause: list[str],
+    variables: dict[str, str],
+    include_plain: bool = False,
+    depth: int = 0,
+) -> tuple[set[str], str | None]:
+    """Names a clause writes through dequoted write-builtin positions.
+
+    The masked views cannot see a builtin or target name that was quoted or
+    escaped; this scanner reads the dequoted Word text instead. It only records
+    explicit writes in builtin argument positions, so prose arguments to an
+    ordinary command are not treated as assignments.
+    """
+    written: set[str] = set()
+    reason: str | None = None
+
+    def mark_name(value: str) -> None:
+        nonlocal reason
+        if "$" in value:
+            reason = reason or "computed"
+        elif VARIABLE_NAME.fullmatch(value):
+            written.add(value)
+
+    try:
+        index = command_index(clause, variables)
+    except Denial:
+        index = -1
+    if include_plain:
+        prefix = clause if index < 0 else clause[:index]
+        for token in prefix:
+            word = str(token)
+            name = _assignment_name(word)
+            if name is not None:
+                written.add(name)
+    if index < 0:
+        return written, reason
+    head_word = str(clause[index])
+    if "$" in head_word:
+        resolved = resolve_variable_word(head_word, variables)
+        if resolved is None:
+            return written, reason
+        head_word = resolved
+    head = head_word.rsplit("/", 1)[-1]
+    if head not in WRITE_BUILTINS:
+        return written, reason
+    if head == "trap" and depth >= 8:
+        return written, "computed"
+    args = [str(token) for token in strip_redirections(clause[index + 1 :])]
+
+    if head in ("for", "select"):
+        if args:
+            mark_name(args[0])
+    elif head == "read":
+        if any("$" in arg for arg in args):
+            reason = reason or "computed"
+        j = 0
+        terminated = False
+        while j < len(args):
+            token = args[j]
+            j += 1
+            if terminated:
+                mark_name(token)
+                continue
+            if token == "--":
+                terminated = True
+                continue
+            if token == "-" or not token.startswith("-") or len(token) == 1:
+                terminated = True
+                mark_name(token)
+                continue
+            if token.startswith("--"):
+                continue
+            chars = token[1:]
+            k = 0
+            while k < len(chars):
+                flag = chars[k]
+                k += 1
+                if flag in READ_OPTION_VALUES:
+                    remainder = chars[k:]
+                    if remainder:
+                        if flag == "a":
+                            mark_name(remainder)
+                        k = len(chars)
+                    else:
+                        if j < len(args):
+                            value = args[j]
+                            j += 1
+                            if flag == "a":
+                                mark_name(value)
+                        k = len(chars)
+                    break
+    elif head in ("mapfile", "readarray"):
+        if any("$" in arg for arg in args):
+            reason = reason or "computed"
+        j = 0
+        terminated = False
+        while j < len(args):
+            token = args[j]
+            j += 1
+            if terminated:
+                mark_name(token)
+                continue
+            if token == "--":
+                terminated = True
+                continue
+            if token == "-" or not token.startswith("-") or len(token) == 1:
+                terminated = True
+                mark_name(token)
+                continue
+            if token.startswith("--"):
+                continue
+            chars = token[1:]
+            k = 0
+            while k < len(chars):
+                flag = chars[k]
+                k += 1
+                if flag in MAPFILE_OPTION_VALUES:
+                    remainder = chars[k:]
+                    if remainder:
+                        k = len(chars)
+                    else:
+                        if j < len(args):
+                            j += 1
+                        k = len(chars)
+                    break
+    elif head == "getopts":
+        if len(args) >= 2:
+            mark_name(args[1])
+    elif head in ("declare", "typeset", "local", "export", "readonly"):
+        nameref = False
+        query = False
+        parsing_options = True
+        operands: list[str] = []
+        for token in args:
+            if parsing_options and token == "--":
+                parsing_options = False
+                continue
+            if parsing_options and token.startswith("-") and token != "-":
+                if not token.startswith("--"):
+                    if "n" in token[1:]:
+                        nameref = True
+                    if "p" in token[1:]:
+                        query = True
+                continue
+            parsing_options = False
+            operands.append(token)
+        if not query or head in ("export", "readonly"):
+            for token in operands:
+                if query:
+                    if "$" in token:
+                        reason = reason or "computed"
+                        continue
+                    name_part = token.split("=", 1)[0]
+                    match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)", name_part)
+                    if match:
+                        written.add(match.group(1))
+                    continue
+                name_part = token.split("=", 1)[0]
+                if "$" in name_part:
+                    reason = reason or "computed"
+                else:
+                    match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)", name_part)
+                    if match:
+                        written.add(match.group(1))
+        if nameref and not query:
+            reason = "nameref"
+    elif head == "unset":
+        for token in args:
+            if token == "--" or (token.startswith("-") and token != "-"):
+                continue
+            mark_name(token)
+    elif head == "printf":
+        j = 0
+        after_options = False
+        while j < len(args):
+            token = args[j]
+            j += 1
+            if after_options:
+                break
+            if token == "--":
+                after_options = True
+                continue
+            if token == "-v":
+                if j < len(args):
+                    mark_name(args[j])
+                    j += 1
+                after_options = True
+                continue
+            if token.startswith("-v") and len(token) > 2:
+                mark_name(token[2:])
+                after_options = True
+                continue
+            if token.startswith("-") and token != "-":
+                continue
+            after_options = True
+    elif head == "let":
+        for token in args:
+            if "$" in token:
+                reason = reason or "computed"
+                continue
+            for match in re.finditer(
+                r"(?<![A-Za-z0-9_$])([A-Za-z_][A-Za-z0-9_]*)\s*(?:\+\+|--|[-+*/%]?=)",
+                token,
+            ):
+                written.add(match.group(1))
+            for match in re.finditer(r"(?:\+\+|--)\s*([A-Za-z_][A-Za-z0-9_]*)", token):
+                written.add(match.group(1))
+    elif head == "wait":
+        j = 0
+        while j < len(args):
+            token = args[j]
+            j += 1
+            if token == "--" or token == "-":
+                continue
+            if token.startswith("-"):
+                if token == "-p":
+                    if j < len(args):
+                        mark_name(args[j])
+                        j += 1
+                elif token.startswith("-p") and len(token) > 2:
+                    mark_name(token[2:])
+                continue
+    elif head == "coproc":
+        if args:
+            first = args[0]
+            if not first.startswith("-"):
+                mark_name(first)
+    elif head == "trap":
+        j = 0
+        while j < len(args) and args[j].startswith("-") and args[j] not in ("-", "--"):
+            if args[j] in ("-l", "-p"):
+                return written, reason
+            j += 1
+        if j < len(args) and args[j] == "--":
+            j += 1
+        if j >= len(args):
+            return written, reason
+        action = args[j]
+        if action in ("", "-"):
+            return written, reason
+        reason_text = variable_command_word_taint(action)
+        if reason_text is not None:
+            reason = reason or reason_text
+        try:
+            action_tokens = tokenize(action)
+            action_clauses, _ = split_clauses_with_context(action_tokens)
+        except Denial:
+            return written, reason or "computed"
+        for action_clause in action_clauses:
+            action_written, action_reason = _dequoted_writes(
+                action_clause, variables, include_plain=True, depth=depth + 1
+            )
+            written |= action_written
+            if action_reason is not None and reason is None:
+                reason = action_reason
+    return written, reason
+
+
+def path_assigned_in_clause(clause: list[str], variables: dict[str, str]) -> bool:
+    """True when a clause reassigns PATH in assignment or builtin form."""
+    written, _ = _dequoted_writes(clause, variables, include_plain=True)
+    if "PATH" in written:
+        return True
+    words = [str(token) for token in clause]
+    if (
+        words
+        and words[0] == "PATH"
+        and len(words) > 1
+        and ARITHMETIC_WRITE_OP.fullmatch(words[1])
+    ):
+        return True
+    if words:
+        step = ARITHMETIC_STEP.fullmatch(words[0])
+        if step and step.group(1) == "PATH":
+            return True
+    expanding_text = " ".join(getattr(token, "expanding", str(token)) for token in clause)
+    return bool(variable_default_write_pattern("PATH").search(expanding_text))
 
 
 def taint_clause_writes(clause: list[str], variables: dict[str, str], names: Iterable[str]) -> None:
@@ -1064,6 +1429,9 @@ def taint_clause_writes(clause: list[str], variables: dict[str, str], names: Ite
     reason = variable_command_word_taint(" ".join(shlex.quote(str(token)) for token in clause))
     if reason is None and CLI_PATH_NAMEREF.search(masked_text):
         reason = "nameref"
+    written, token_reason = _dequoted_writes(clause, variables)
+    if reason is None and token_reason is not None:
+        reason = token_reason
     if reason is not None and VARIABLE_TAINT_ALL not in variables:
         variables[VARIABLE_TAINT_ALL] = reason
     # `(( NAME = … ))` reaches here with its `((`/`))` split off, as a clause
@@ -1080,9 +1448,12 @@ def taint_clause_writes(clause: list[str], variables: dict[str, str], names: Ite
     if arithmetic_target is not None:
         candidates.add(arithmetic_target)
     for name in candidates:
-        if name == arithmetic_target or variable_nonplain_write_pattern(name).search(masked_text) or variable_default_write_pattern(
-            name
-        ).search(expanding_text):
+        if (
+            name == arithmetic_target
+            or name in written
+            or variable_nonplain_write_pattern(name).search(masked_text)
+            or variable_default_write_pattern(name).search(expanding_text)
+        ):
             variables[name] = VARIABLE_REWRITTEN
             variables.pop(CLI_PATH_ALIAS_QUOTED + name, None)
 
@@ -1726,6 +2097,122 @@ def walk_script(script, visit, blocked_names, variables, assignments, seen) -> N
         raise failure
 
 
+def _nested_command_text(tokens: list[str], shell: bool) -> str:
+    if shell:
+        return " ".join(str(token) for token in tokens)
+    return " ".join(shlex.quote(str(token)) for token in tokens)
+
+
+def wrapper_inner_commands(executable: str, remaining: list[str]) -> list[str]:
+    """Inner commands a wrapper reached through a variable still carries."""
+    tokens = list(strip_redirections(remaining))
+    if executable == "flock":
+        for index, token in enumerate(tokens):
+            text = str(token)
+            if text in ("-c", "--command"):
+                return [str(tokens[index + 1])] if index + 1 < len(tokens) else []
+            if text.startswith("--command="):
+                return [text.split("=", 1)[1]]
+        cursor = 0
+        while cursor < len(tokens):
+            text = str(tokens[cursor])
+            if text == "--":
+                cursor += 1
+                break
+            if text in FLOCK_VALUE_OPTIONS:
+                cursor += 2
+                continue
+            if text.startswith("-") and text != "-":
+                cursor += 1
+                continue
+            break
+        if cursor >= len(tokens):
+            return []
+        cursor += 1
+        if cursor < len(tokens) and str(tokens[cursor]) == "--":
+            cursor += 1
+        if cursor < len(tokens):
+            return [_nested_command_text(tokens[cursor:], shell=False)]
+        return []
+    if executable == "watch":
+        tokens = tokens[skip_options(tokens, 0, WATCH_VALUE_OPTIONS) :]
+        return [_nested_command_text(tokens, shell=True)] if tokens else []
+    if executable == "strace":
+        tokens = tokens[skip_options(tokens, 0, STRACE_VALUE_OPTIONS) :]
+        return [_nested_command_text(tokens, shell=False)] if tokens else []
+    if executable == "parallel":
+        tokens = tokens[skip_options(tokens, 0, PARALLEL_VALUE_OPTIONS) :]
+        command_tokens: list[str] = []
+        for token in tokens:
+            if str(token) == ":::":
+                break
+            command_tokens.append(token)
+        return [_nested_command_text(command_tokens, shell=True)] if command_tokens else []
+    return []
+
+
+def loop_body_ranges(clauses: list[list[str]]) -> list[tuple[int, int]]:
+    """Clause index ranges of `for`/`select`/`while`/`until` loops."""
+    frames: list[int] = []
+    ranges: list[tuple[int, int]] = []
+    for index, clause in enumerate(clauses):
+        if not clause:
+            continue
+        first = clause[0]
+        if getattr(first, "literal", False):
+            continue
+        token = str(first)
+        if token in ("for", "select", "while", "until"):
+            frames.append(index)
+        elif token == "done" and frames:
+            ranges.append((frames.pop(), index))
+    return ranges
+
+
+def apply_loop_writes(
+    clauses: list[list[str]],
+    start: int,
+    end: int,
+    variables: dict[str, str],
+    names: Iterable[str],
+    deny_path: Callable[[], None],
+) -> None:
+    """Apply every write in a loop construct before resolving anything inside.
+
+    A loop body can run again after its last clause, so a write later in the
+    body must be visible to an earlier clause's command-word resolution. Plain
+    assignments in the body are applied only when they agree with the current
+    value; a different assignment makes the name unresolvable for the loop
+    rather than overwriting the state in a way that could admit a command.
+    """
+    for index in range(start, end + 1):
+        clause = clauses[index]
+        if path_assigned_in_clause(clause, variables):
+            deny_path()
+        try:
+            command_at = command_index(clause, variables)
+        except Denial:
+            command_at = -1
+        prefix = clause if command_at < 0 else clause[:command_at]
+        for token in prefix:
+            word = str(token)
+            name = _assignment_name(word)
+            if name is None:
+                continue
+            left = word.split("=", 1)[0]
+            if left.endswith("+") or "[" in left:
+                if name in variables:
+                    variables[name] = VARIABLE_REWRITTEN
+                    variables.pop(CLI_PATH_ALIAS_QUOTED + name, None)
+                continue
+            value = word.split("=", 1)[1]
+            if name in variables and variables[name] != VARIABLE_REWRITTEN and not variables[name].startswith("\x00"):
+                if variables[name] != value:
+                    variables[name] = VARIABLE_REWRITTEN
+                    variables.pop(CLI_PATH_ALIAS_QUOTED + name, None)
+        taint_clause_writes(clause, variables, names)
+
+
 def walk(
     command: str,
     visit: Callable[[str, list[str]], None],
@@ -1818,15 +2305,82 @@ def walk(
                 shell_bodies.extend(all_bodies)
                 break
 
-    for clause, current_shell in zip(clauses, clause_contexts):
+    loop_starts: dict[int, list[int]] = {}
+    for start, end in loop_body_ranges(clauses):
+        loop_starts.setdefault(start, []).append(end)
+
+    def deny_path_reassignment() -> None:
+        deny(
+            "cannot safely inspect a command that reassigns `PATH`. "
+            "Allowed next step: do not reassign PATH in the command; name the "
+            "permitted executable literally or use its absolute path; no route "
+            "is granted to run a blocked executable."
+        )
+
+    for clause_index, (clause, current_shell) in enumerate(zip(clauses, clause_contexts)):
+        for loop_end in loop_starts.get(clause_index, ()):
+            apply_loop_writes(
+                clauses,
+                clause_index,
+                loop_end,
+                variables,
+                taint_names,
+                deny_path_reassignment,
+            )
         earlier = dict(variables)
         record_assignments(clause, variables, alias_names if current_shell else None)
         taint_clause_writes(clause, variables, taint_names)
+        if path_assigned_in_clause(clause, variables):
+            deny_path_reassignment()
         index = command_index(clause, variables)
         if index < 0:
             continue
         executable = resolve_executable(clause[index], variables, blocked_names, earlier, write_view, write_view_default, all_unresolvable)
         remaining = clause[index + 1 :]
+        if executable == "hash":
+            for token in strip_redirections(remaining):
+                raw = str(token)
+                resolved = resolve_variable_word(raw, variables) if "$" in raw else raw
+                if resolved is None:
+                    deny(
+                        "cannot safely inspect a dynamic argument to `hash`. "
+                        "Allowed next step: use a literal `hash` argument or remove "
+                        "the `hash` rebinding; no route is granted to run a blocked "
+                        "executable."
+                    )
+                for argument in {raw, resolved}:
+                    if argument.startswith("-") and not argument.startswith("--") and "p" in argument[1:]:
+                        deny(
+                            "cannot safely inspect command-name rebinding with `hash -p`. "
+                            "Allowed next step: remove the `hash` option and name the "
+                            "permitted executable literally; no route is granted to run "
+                            "a blocked executable."
+                        )
+                    if "/" in argument:
+                        deny(
+                            "cannot safely inspect command-name rebinding with a `hash` "
+                            "path argument. Allowed next step: remove the `hash` path "
+                            "argument and name the permitted executable literally; no "
+                            "route is granted to run a blocked executable."
+                        )
+        elif executable == "alias":
+            for token in strip_redirections(remaining):
+                raw = str(token)
+                resolved = resolve_variable_word(raw, variables) if "$" in raw else raw
+                if resolved is None:
+                    deny(
+                        "cannot safely inspect a dynamic argument to `alias`. "
+                        "Allowed next step: use a literal `alias` argument or remove "
+                        "the alias definition; no route is granted to run a blocked "
+                        "executable."
+                    )
+                if "=" in raw or "=" in resolved:
+                    deny(
+                        "cannot safely inspect a shell `alias` definition. "
+                        "Allowed next step: remove the alias definition and name the "
+                        "permitted executable literally; no route is granted to run "
+                        "a blocked executable."
+                    )
         visit(executable, remaining)
 
         if executable in SHELLS:
@@ -1900,6 +2454,16 @@ def walk(
                 if option in ("-exec", "-execdir") and option_index + 1 < len(remaining):
                     nested = " ".join(shlex.quote(token) for token in remaining[option_index + 1 :])
                     walk(nested, visit, blocked_names, variables.copy(), arithmetic_assignments, arithmetic_seen)
+        elif executable in ("flock", "watch", "strace", "parallel"):
+            for nested in wrapper_inner_commands(executable, remaining):
+                walk(
+                    nested,
+                    visit,
+                    blocked_names,
+                    variables.copy(),
+                    arithmetic_assignments,
+                    arithmetic_seen,
+                )
 
     for body in shell_bodies:
         walk_script(body, visit, blocked_names, variables.copy(), arithmetic_assignments, arithmetic_seen)
